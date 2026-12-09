@@ -1284,6 +1284,68 @@ it.effect("stops new reads after a rate limit while leaving manual actions avail
   }),
 );
 
+it.effect(
+  "does not pause unrelated background reads when a provider manages resource-scoped rate limits",
+  () =>
+    Effect.gen(function* () {
+      let checksCalls = 0;
+      let actionInteractive = false;
+      const service = yield* makeService({
+        projects: [
+          project({ id: "p1", title: "cloud", workspaceRoot: "/cloud", repository: "acme/web" }),
+        ],
+        providers: [
+          fakePullRequestProvider(SourceControlProviderKind.make("github"), {
+            managesRateLimit: true,
+            listChangeRequests: () =>
+              Effect.fail(
+                new PullRequestProviderError({
+                  provider: SourceControlProviderKind.make("github"),
+                  operation: "listChangeRequests",
+                  reason: "rate-limited",
+                  detail:
+                    "github graphql requests to github.com are paused until the rate limit resets.",
+                }),
+              ),
+            getChangeRequestChecks: () =>
+              Effect.sync(() => {
+                checksCalls += 1;
+                return { state: "open" as const, checks: [] };
+              }),
+            runAction: () =>
+              SourceControlRateLimit.Interactive.pipe(
+                Effect.tap((interactive) =>
+                  Effect.sync(() => {
+                    actionInteractive = interactive;
+                  }),
+                ),
+                Effect.asVoid,
+              ),
+          }),
+        ],
+      });
+
+      const listed = yield* service.list({ state: "open", involvement: "all" });
+      assert.lengthOf(listed.errors, 1);
+
+      const checks = yield* service.checks({
+        projectId: "p1" as ProjectId,
+        repository: "acme/web",
+        number: 1,
+      });
+      assert.strictEqual(checks?.state, "open");
+      assert.strictEqual(checksCalls, 1);
+
+      yield* service.runAction({
+        projectId: "p1" as ProjectId,
+        repository: "acme/web",
+        number: 1,
+        action: "close",
+      });
+      assert.isTrue(actionInteractive);
+    }),
+);
+
 it.effect("refuses a repository that does not belong to the requested project", () =>
   Effect.gen(function* () {
     const service = yield* makeService({

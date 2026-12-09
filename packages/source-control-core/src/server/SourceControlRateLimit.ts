@@ -29,6 +29,7 @@ export const Interactive = Context.Reference<boolean>(
 interface RateLimitKey {
   readonly provider: SourceControlProviderKind;
   readonly host: string;
+  readonly resource?: string | undefined;
 }
 
 interface RateLimitLease extends RateLimitKey {
@@ -46,11 +47,14 @@ export class SourceControlRateLimitPausedError extends Schema.TaggedError<Source
   {
     provider: SourceControlProviderKindSchema,
     host: Schema.String,
+    resource: Schema.optionalKey(Schema.String),
     retryAt: Schema.Number,
   },
 ) {
   get detail(): string {
-    return `${this.provider} requests to ${this.host} are paused until the rate limit resets.`;
+    return this.resource === undefined
+      ? `${this.provider} requests to ${this.host} are paused until the rate limit resets.`
+      : `${this.provider} ${this.resource} requests to ${this.host} are paused until the rate limit resets.`;
   }
 
   override get message(): string {
@@ -72,8 +76,17 @@ export class SourceControlRateLimit extends Context.Service<
   }
 >()("@t3tools/source-control-core/server/SourceControlRateLimit") {}
 
-function normalizedKey(key: RateLimitKey, scope: string): string {
-  return `${key.provider}\0${key.host.trim().toLowerCase()}\0${scope}`;
+export function normalizeResource(resource: string | undefined): string | undefined {
+  const normalized = resource?.trim().toLowerCase();
+  return normalized !== undefined && normalized.length > 0 ? normalized : undefined;
+}
+
+function normalizedKey(
+  key: RateLimitKey,
+  scope: string,
+  resource = normalizeResource(key.resource),
+): string {
+  return `${key.provider}\0${key.host.trim().toLowerCase()}\0${resource ?? ""}\0${scope}`;
 }
 
 function fallbackCooldownMs(attempt: number): number {
@@ -89,7 +102,7 @@ export function retryAtFromHeader(value: string | undefined, now: number): numbe
   if (/^\d+$/u.test(normalized)) {
     const seconds = Number(normalized);
     const retryAt = now + seconds * 1_000;
-    return Number.isSafeInteger(retryAt) ? retryAt : undefined;
+    return Number.isSafeInteger(retryAt) && retryAt > now ? retryAt : undefined;
   }
   const retryAt = Date.parse(normalized);
   return Number.isFinite(retryAt) && retryAt > now ? retryAt : undefined;
@@ -103,12 +116,14 @@ export const make = Effect.gen(function* () {
     "SourceControlRateLimit.check",
   )(function* (input, options) {
     const now = yield* Clock.currentTimeMillis;
-    const key = normalizedKey(input, yield* CredentialScope);
+    const resource = normalizeResource(input.resource);
+    const key = normalizedKey(input, yield* CredentialScope, resource);
     const entry = (yield* Ref.get(entries)).get(key);
     if (entry !== undefined && entry.retryAt > now && options?.allowPaused !== true) {
       return yield* new SourceControlRateLimitPausedError({
         provider: input.provider,
         host: input.host.trim().toLowerCase(),
+        ...(resource === undefined ? {} : { resource }),
         retryAt: entry.retryAt,
       });
     }
@@ -162,7 +177,12 @@ export const make = Effect.gen(function* () {
     const key = normalizedKey(input, yield* CredentialScope);
     yield* Ref.update(entries, (current) => {
       const previous = current.get(key);
-      if (previous === undefined || previous.generation !== input.lease || previous.retryAt > now) {
+      if (
+        previous === undefined ||
+        previous.generation !== input.lease ||
+        previous.retryAt > now ||
+        (previous.attempt === 0 && previous.retryAt === 0)
+      ) {
         return current;
       }
       const next = new Map(current);

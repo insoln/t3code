@@ -3,6 +3,7 @@ import { SourceControlProviderKind } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -19,8 +20,17 @@ import * as GitHubCredentials from "./GitHubCredentials.ts";
 import * as GitHubQuota from "./GitHubQuota.ts";
 
 const DEFAULT_TIMEOUT = Duration.seconds(30);
-/** GitHub's secondary limits penalize concurrent bursts. */
+/**
+ * GitHub's secondary limits penalize concurrent bursts; throttle background reads after a
+ * secondary limit or below 25% remaining quota, stepping back up every 4 consecutive successes.
+ */
 const CONCURRENCY = 8;
+const SECONDARY_THROTTLED_CONCURRENCY = 2;
+const LOW_QUOTA_CONCURRENCY = 3;
+const LOW_QUOTA_RATIO = 0.25;
+const RECOVERY_SUCCESS_STEP = 4;
+const SECONDARY_PACING_INTERVAL_MS = 250;
+const LOW_QUOTA_PACING_INTERVAL_MS = 200;
 const REQUEST_HEADERS = { "x-github-api-version": "2022-11-28", "user-agent": "t3code" };
 
 /** Pin requests to this host's credential across account switches. Keep it out of RPCs/cache keys. */
@@ -57,6 +67,7 @@ export class GitHubApiRateLimitError extends Schema.TaggedError<GitHubApiRateLim
   {
     host: Schema.String,
     operation: Schema.String,
+    resource: Schema.optionalKey(Schema.String),
     retryAt: Schema.optionalKey(Schema.Finite),
   },
 ) {
@@ -166,28 +177,39 @@ function rateLimitAttributes(
     ["x-ratelimit-used", "github.ratelimit.used"],
     ["x-ratelimit-reset", "github.ratelimit.reset"],
   ] as const) {
-    const value = Number(headers[header]);
-    if (headers[header] !== undefined && Number.isFinite(value)) attributes[name] = value;
+    const value = GitHubQuota.parseHeaderNumber(headers[header]);
+    if (value !== undefined) attributes[name] = value;
   }
   const resource = headers["x-ratelimit-resource"];
   if (resource !== undefined) attributes["github.ratelimit.resource"] = resource;
   return attributes;
 }
 
+function isPrimaryQuotaExhausted(headers: Readonly<Record<string, string | undefined>>): boolean {
+  const remaining = GitHubQuota.parseHeaderNumber(headers["x-ratelimit-remaining"]);
+  return remaining !== undefined && remaining <= 0;
+}
+
 function retryAtFrom(
   headers: Readonly<Record<string, string | undefined>>,
   now: number,
+  primaryExhausted: boolean,
 ): number | undefined {
   const fromRetryAfter = SourceControlRateLimit.retryAtFromHeader(headers["retry-after"], now);
   if (fromRetryAfter !== undefined) return fromRetryAfter;
-  const reset = Number(headers["x-ratelimit-reset"]) * 1_000;
-  return Number.isFinite(reset) && reset > now ? reset : undefined;
+  // x-ratelimit-reset is the hourly primary-window reset; secondary limits must not freeze for an hour.
+  if (!primaryExhausted) return undefined;
+  const reset = GitHubQuota.parseHeaderNumber(headers["x-ratelimit-reset"]);
+  if (reset === undefined) return undefined;
+  const resetAtMs = reset * 1_000;
+  return Number.isFinite(resetAtMs) && resetAtMs > now ? resetAtMs : undefined;
 }
 
 /**
  * HTTP 200 GraphQL rate limits use RATE_LIMITED or untyped errors with quota headers. A 403 is a
- * limit only when its quota, body or GraphQL errors name one (older hosts say "abuse detection
- * mechanism"): a proxy in front of GitHub Enterprise can refuse with `Retry-After` alone.
+ * limit only when its quota, body, Retry-After or GraphQL errors name one (older hosts say
+ * "abuse detection mechanism"): a proxy in front of GitHub Enterprise can refuse with
+ * `Retry-After` alone.
  */
 export function isRateLimited(input: {
   readonly status: number;
@@ -196,18 +218,24 @@ export function isRateLimited(input: {
   readonly body?: string;
 }): boolean {
   const { status, headers, graphqlErrors: errors } = input;
+  const primaryExhausted = isPrimaryQuotaExhausted(headers);
+  const hasRetryAfter =
+    headers["retry-after"] !== undefined && headers["retry-after"].trim().length > 0;
   return (
     status === 429 ||
     (errors !== undefined &&
-      (headers["x-ratelimit-remaining"] === "0" ||
+      (primaryExhausted ||
         errors.some(
           (error) =>
             error.type === "RATE_LIMITED" ||
             (typeof error.message === "string" &&
-              /rate limit (already )?exceeded/i.test(error.message)),
+              /exceeded a secondary rate limit|rate limit (already )?exceeded|abuse detection mechanism/i.test(
+                error.message,
+              )),
         ))) ||
     (status === 403 &&
-      (headers["x-ratelimit-remaining"] === "0" ||
+      (primaryExhausted ||
+        hasRetryAfter ||
         namesLimit(input.body) ||
         (errors ?? []).some((error) => namesLimit(error.message))))
   );
@@ -241,7 +269,7 @@ export interface GitHubRequest {
   readonly timeout?: Duration.Input | undefined;
 }
 
-/** REST/GraphQL share credentials, slots, quota reserves and host-wide pauses. */
+/** REST/GraphQL share credentials and slots, with per-resource quota reserves, pauses, and pacing. */
 export class GitHubRequestPolicy extends Context.Service<
   GitHubRequestPolicy,
   {
@@ -313,6 +341,15 @@ function refusedToApp<A>(answer: GitHubAnswer<A>): boolean {
   }
 }
 
+interface PacingBucket {
+  maxConcurrency: number;
+  consecutiveSuccesses: number;
+  generation: number;
+  nextStartAtMs: number;
+  inFlight: number;
+  readonly waiters: Array<Deferred.Deferred<void>>;
+}
+
 /** @public */
 export const make = Effect.gen(function* () {
   const credentials = yield* GitHubCredentials.GitHubCredentials;
@@ -320,6 +357,188 @@ export const make = Effect.gen(function* () {
   const quota = yield* GitHubQuota.GitHubQuota;
   const limits = yield* SourceControlRateLimit.SourceControlRateLimit;
   const slots = yield* Semaphore.make(CONCURRENCY);
+  const pacingBuckets = new Map<string, PacingBucket>();
+
+  const getOrCreateBucket = (key: string): PacingBucket => {
+    let bucket = pacingBuckets.get(key);
+    if (bucket === undefined) {
+      bucket = {
+        maxConcurrency: CONCURRENCY,
+        consecutiveSuccesses: 0,
+        generation: 0,
+        nextStartAtMs: 0,
+        inFlight: 0,
+        waiters: [],
+      };
+      pacingBuckets.set(key, bucket);
+    }
+    return bucket;
+  };
+
+  // Uninterruptible so a shifted waiter is always completed (prevents lost-wakeup deadlock).
+  const wakeNext = (bucket: PacingBucket) =>
+    Effect.uninterruptible(
+      Effect.suspend(() => {
+        const next = bucket.waiters.shift();
+        return next === undefined ? Effect.void : Deferred.succeed(next, undefined);
+      }),
+    );
+
+  const isBucketIdle = (bucket: PacingBucket, now: number) =>
+    bucket.inFlight === 0 &&
+    bucket.waiters.length === 0 &&
+    bucket.maxConcurrency >= CONCURRENCY &&
+    bucket.nextStartAtMs <= now;
+
+  const pruneIfIdle = (key: string, bucket: PacingBucket, now: number) => {
+    if (pacingBuckets.get(key) === bucket && isBucketIdle(bucket, now)) {
+      pacingBuckets.delete(key);
+    }
+    if (pacingBuckets.size > 64) {
+      for (const [candidateKey, candidate] of pacingBuckets) {
+        if (isBucketIdle(candidate, now)) pacingBuckets.delete(candidateKey);
+      }
+    }
+  };
+
+  const isQuotaLow = (host: string, resource: string) =>
+    quota
+      .remainingRatio(host, resource)
+      .pipe(Effect.map((ratio) => ratio !== undefined && ratio < LOW_QUOTA_RATIO));
+
+  const recordSecondaryThrottle = (key: string) =>
+    Effect.sync(() => {
+      const bucket = getOrCreateBucket(key);
+      bucket.maxConcurrency = Math.min(bucket.maxConcurrency, SECONDARY_THROTTLED_CONCURRENCY);
+      bucket.consecutiveSuccesses = 0;
+      bucket.generation += 1;
+      bucket.nextStartAtMs = 0;
+    });
+
+  // Background pacing helpers share the enclosing REST/GraphQL transport span.
+  const recordPacingSuccess = Effect.fnUntraced(function* (
+    key: string,
+    expectedGeneration: number,
+  ) {
+    const bucket = pacingBuckets.get(key);
+    if (
+      bucket === undefined ||
+      bucket.maxConcurrency >= CONCURRENCY ||
+      bucket.generation !== expectedGeneration
+    ) {
+      return;
+    }
+    bucket.consecutiveSuccesses += 1;
+    if (bucket.consecutiveSuccesses < RECOVERY_SUCCESS_STEP) return;
+    bucket.consecutiveSuccesses = 0;
+    bucket.maxConcurrency = Math.min(CONCURRENCY, bucket.maxConcurrency + 1);
+    if (bucket.waiters.length > 0) {
+      yield* wakeNext(bucket);
+    } else if (bucket.maxConcurrency >= CONCURRENCY) {
+      pruneIfIdle(key, bucket, yield* Clock.currentTimeMillis);
+    }
+  });
+
+  const withBackgroundPacing = Effect.fnUntraced(function* <A, E, R>(
+    key: string,
+    host: string,
+    resource: string,
+    admitAndCheck: Effect.Effect<number, SourceControlRateLimit.SourceControlRateLimitPausedError>,
+    run: Effect.Effect<A, E, R>,
+  ) {
+    let quotaLow = yield* isQuotaLow(host, resource);
+    const existing = pacingBuckets.get(key);
+    if (!quotaLow) {
+      if (existing === undefined) return yield* run;
+      if (
+        existing.maxConcurrency >= CONCURRENCY &&
+        existing.inFlight === 0 &&
+        existing.waiters.length === 0
+      ) {
+        pacingBuckets.delete(key);
+        return yield* run;
+      }
+    }
+    yield* admitAndCheck;
+    return yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        let waited = false;
+        let acquiredBucket: PacingBucket | undefined;
+        while (acquiredBucket === undefined) {
+          const bucket = getOrCreateBucket(key);
+          const limit = Math.min(
+            bucket.maxConcurrency,
+            quotaLow ? LOW_QUOTA_CONCURRENCY : CONCURRENCY,
+          );
+          if (bucket.inFlight < limit) {
+            bucket.inFlight += 1;
+            if (bucket.inFlight < limit && bucket.waiters.length > 0) {
+              yield* wakeNext(bucket);
+            }
+            acquiredBucket = bucket;
+            break;
+          }
+          waited = true;
+          const waiter = yield* Deferred.make<void>();
+          bucket.waiters.push(waiter);
+          yield* restore(Deferred.await(waiter)).pipe(
+            Effect.onInterrupt(() =>
+              Effect.gen(function* () {
+                const index = bucket.waiters.indexOf(waiter);
+                if (index !== -1) {
+                  bucket.waiters.splice(index, 1);
+                } else {
+                  yield* wakeNext(bucket);
+                }
+                pruneIfIdle(key, bucket, yield* Clock.currentTimeMillis);
+              }),
+            ),
+          );
+          quotaLow = yield* isQuotaLow(host, resource);
+        }
+        const bucket = acquiredBucket;
+        return yield* restore(
+          Effect.gen(function* () {
+            if (waited) yield* admitAndCheck;
+            const intervalMs =
+              bucket.maxConcurrency < CONCURRENCY
+                ? SECONDARY_PACING_INTERVAL_MS
+                : quotaLow
+                  ? LOW_QUOTA_PACING_INTERVAL_MS
+                  : 0;
+            if (intervalMs > 0) {
+              const now = yield* Clock.currentTimeMillis;
+              const previousNext = bucket.nextStartAtMs;
+              const startAt = previousNext > now ? previousNext : now;
+              const reservedNext = startAt + intervalMs;
+              bucket.nextStartAtMs = reservedNext;
+              const waitMs = startAt - now;
+              if (waitMs > 0) {
+                yield* Effect.sleep(Duration.millis(waitMs)).pipe(
+                  Effect.onInterrupt(() =>
+                    Effect.sync(() => {
+                      if (bucket.nextStartAtMs === reservedNext) {
+                        bucket.nextStartAtMs = previousNext;
+                      }
+                    }),
+                  ),
+                );
+              }
+            }
+            return yield* run;
+          }),
+        ).pipe(
+          Effect.ensuring(
+            Effect.gen(function* () {
+              bucket.inFlight = Math.max(0, bucket.inFlight - 1);
+              yield* wakeNext(bucket);
+              pruneIfIdle(key, bucket, yield* Clock.currentTimeMillis);
+            }),
+          ),
+        );
+      }),
+    );
+  });
 
   const personalCredential = (host: string) =>
     credentials.get(host).pipe(
@@ -393,40 +612,66 @@ export const make = Effect.gen(function* () {
     ) => Effect.Effect<GitHubAnswer<A>, E, R>,
   ) {
     const host = normalizeHost(input.host);
+    const resource = SourceControlRateLimit.normalizeResource(input.resource) ?? "core";
     const context = { host, operation: input.operation };
     yield* Effect.annotateCurrentSpan({
       "github.host": host,
       "github.operation": input.operation,
+      "github.resource": resource,
     });
     const scope = yield* SourceControlRateLimit.CredentialScope;
-    // A refusal pauses the whole host, whichever quota it spent: the key PullRequestService
-    // records its own backoff under.
-    const key = { provider: SourceControlProviderKind.make("github"), host };
+    // Isolate pauses per resource (`graphql` vs `core` vs `search`) so one quota never freezes another.
+    const key = { provider: SourceControlProviderKind.make("github"), host, resource };
+
+    const recordSuccess = Effect.fnUntraced(function* (
+      lease: number,
+      bucketKey: string,
+      pacingGeneration: number,
+    ) {
+      yield* limits.recordSuccess({ ...key, lease });
+      yield* recordPacingSuccess(bucketKey, pacingGeneration);
+    });
 
     // Settlement annotates the request span with status and rate-limit attributes.
     const settle = Effect.fnUntraced(function* (
       lease: number,
       answer: GitHubAnswer<A>,
       held: ChosenCredential,
+      bucketKey: string,
+      pacingGeneration: number,
     ) {
-      yield* quota.observe(host, answer.headers);
+      yield* quota.observe(host, answer.headers, resource);
       yield* Effect.annotateCurrentSpan({
         ...(answer.status === undefined ? {} : { "http.response.status_code": answer.status }),
         ...rateLimitAttributes(answer.headers),
       });
       switch (answer._tag) {
         case "Ok":
-          yield* limits.recordSuccess({ ...key, lease });
+          yield* recordSuccess(lease, bucketKey, pacingGeneration);
           return answer.value;
         case "RateLimited": {
-          const retryAt = retryAtFrom(answer.headers, yield* Clock.currentTimeMillis);
+          const headerResource = SourceControlRateLimit.normalizeResource(
+            answer.headers["x-ratelimit-resource"],
+          );
+          const sameResourceHeaders = headerResource === undefined || headerResource === resource;
+          const primaryExhausted = sameResourceHeaders && isPrimaryQuotaExhausted(answer.headers);
+          const retryAt = retryAtFrom(
+            answer.headers,
+            yield* Clock.currentTimeMillis,
+            primaryExhausted,
+          );
           yield* limits.recordRateLimit({ ...key, lease, retryAt });
+          if (!primaryExhausted) {
+            yield* recordSecondaryThrottle(bucketKey);
+          }
           yield* Effect.annotateCurrentSpan({
             "github.rate_limited": true,
+            "github.rate_limit.kind": primaryExhausted ? "primary" : "secondary",
             ...(retryAt === undefined ? {} : { "github.retry_at": retryAt }),
           });
           return yield* new GitHubApiRateLimitError({
             ...context,
+            resource,
             ...(retryAt === undefined ? {} : { retryAt }),
           });
         }
@@ -451,53 +696,62 @@ export const make = Effect.gen(function* () {
     });
 
     /** One send under `held`; `Retry` hands an app-refused request to the user's credential. */
-    const attempt = (held: ChosenCredential) =>
-      slots
-        .withPermit(
-          Effect.gen(function* () {
-            const lease = yield* quota
-              .admit(host, input.resource, { allowReserve: input.allowReserve })
-              .pipe(
-                Effect.andThen(
-                  limits.check(key, input.allowReserve ? { allowPaused: true } : undefined),
-                ),
-                Effect.tapError((paused) =>
-                  Effect.annotateCurrentSpan({
-                    "github.paused": true,
-                    "github.retry_at": paused.retryAt,
-                  }),
-                ),
-              );
-            // One deadline covers the headers and the body: a host that answers headers and then
-            // stalls must not hold a shared slot for undici's own five-minute body timeout.
-            const answer = yield* send(
-              { ...REQUEST_HEADERS, authorization: `Bearer ${Redacted.value(held.token)}` },
-              originOf(held),
-            ).pipe(
-              Effect.timeoutOrElse({
-                duration: input.timeout ?? DEFAULT_TIMEOUT,
-                orElse: () =>
-                  Effect.fail(
-                    new GitHubApiRequestError({ ...context, cause: new Cause.TimeoutError() }),
-                  ),
-              }),
-            );
-            if (held.fromApp && refusedToApp(answer)) {
-              const personal = yield* Effect.option(personalCredential(host));
-              if (Option.isSome(personal)) {
-                yield* quota.observe(host, answer.headers);
-                yield* limits.recordSuccess({ ...key, lease });
-                yield* Effect.annotateCurrentSpan({ "github.app_refused": true });
-                return { _tag: "Retry", with: personal.value } as const;
-              }
-            }
-            return { _tag: "Done", value: yield* settle(lease, answer, held) } as const;
+    const attempt = Effect.fnUntraced(function* (held: ChosenCredential) {
+      const effectiveScope = scope || held.fingerprint;
+      const bucketKey = `${host}\0${resource}\0${effectiveScope}`;
+      const admitAndCheck = quota.admit(host, resource, { allowReserve: input.allowReserve }).pipe(
+        Effect.andThen(limits.check(key, input.allowReserve ? { allowPaused: true } : undefined)),
+        Effect.tapError((paused) =>
+          Effect.annotateCurrentSpan({
+            "github.paused": true,
+            "github.retry_at": paused.retryAt,
           }),
-        )
-        // The rate-limit scope follows the credential, so a pause on one account never blocks another.
-        .pipe(
-          Effect.provideService(SourceControlRateLimit.CredentialScope, scope || held.fingerprint),
-        );
+        ),
+      );
+
+      const executeAttempt = slots.withPermit(
+        Effect.gen(function* () {
+          const lease = yield* admitAndCheck;
+          const pacingGeneration = pacingBuckets.get(bucketKey)?.generation ?? 0;
+          // One deadline covers the headers and the body: a host that answers headers and then
+          // stalls must not hold a shared slot for undici's own five-minute body timeout.
+          const answer = yield* send(
+            { ...REQUEST_HEADERS, authorization: `Bearer ${Redacted.value(held.token)}` },
+            originOf(held),
+          ).pipe(
+            Effect.timeoutOrElse({
+              duration: input.timeout ?? DEFAULT_TIMEOUT,
+              orElse: () =>
+                Effect.fail(
+                  new GitHubApiRequestError({ ...context, cause: new Cause.TimeoutError() }),
+                ),
+            }),
+          );
+          if (held.fromApp && refusedToApp(answer)) {
+            const personal = yield* Effect.option(personalCredential(host));
+            if (Option.isSome(personal)) {
+              yield* quota.observe(host, answer.headers, resource);
+              yield* recordSuccess(lease, bucketKey, pacingGeneration);
+              yield* Effect.annotateCurrentSpan({ "github.app_refused": true });
+              return { _tag: "Retry", with: personal.value } as const;
+            }
+          }
+          return {
+            _tag: "Done",
+            value: yield* settle(lease, answer, held, bucketKey, pacingGeneration),
+          } as const;
+        }),
+      );
+
+      const guarded = input.allowReserve
+        ? executeAttempt
+        : withBackgroundPacing(bucketKey, host, resource, admitAndCheck, executeAttempt);
+
+      // The rate-limit scope follows the credential, so a pause on one account never blocks another.
+      return yield* guarded.pipe(
+        Effect.provideService(SourceControlRateLimit.CredentialScope, effectiveScope),
+      );
+    });
 
     // Only an app credential is handed on, so this runs at most twice.
     let held = yield* choose(host, false);

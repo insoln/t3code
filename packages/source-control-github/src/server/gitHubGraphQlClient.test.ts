@@ -147,26 +147,46 @@ describe("GitHubGraphQlAuth", () => {
     },
   );
 
-  it.effect("pauses the host on a RATE_LIMITED answer sent with HTTP 200", () => {
-    const reset = Math.floor(NOW / 1000) + 600;
-    const { layer, requests } = harness(() =>
-      json(
-        { data: null, errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded" }] },
-        { headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(reset) } },
-      ),
-    );
-    return Effect.gen(function* () {
-      yield* TestClock.setTime(NOW);
-      const first = yield* Effect.flip(readStats("github.com"));
-      expect(first).toMatchObject({ _tag: "GitHubApiRateLimitError", retryAt: reset * 1000 });
-      const api = yield* GitHubRest.GitHubRest;
-      const rest = yield* Effect.flip(
-        api.rest({ host: "github.com", operation: "stack", path: "repos/acme/web/stacks" }),
+  it.effect(
+    "pauses only graphql on a RATE_LIMITED answer sent with HTTP 200, leaving REST core unblocked",
+    () => {
+      const reset = Math.floor(NOW / 1000) + 600;
+      const { layer, requests } = harness((request) =>
+        request.url.endsWith("/graphql")
+          ? json(
+              {
+                data: null,
+                errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded" }],
+              },
+              { headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(reset) } },
+            )
+          : json({ ok: true }),
       );
-      expect(rest).toMatchObject({ _tag: "SourceControlRateLimitPausedError" });
-      expect(requests).toHaveLength(1);
-    }).pipe(Effect.provide(layer));
-  });
+      return Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const first = yield* Effect.flip(readStats("github.com"));
+        expect(first).toMatchObject({
+          _tag: "GitHubApiRateLimitError",
+          resource: "graphql",
+          retryAt: reset * 1000,
+        });
+        const secondGraphQl = yield* Effect.flip(readStats("github.com", 8));
+        expect(secondGraphQl).toMatchObject({
+          _tag: "SourceControlRateLimitPausedError",
+          resource: "graphql",
+          retryAt: reset * 1000,
+        });
+        const api = yield* GitHubRest.GitHubRest;
+        const rest = yield* api.rest({
+          host: "github.com",
+          operation: "stack",
+          path: "repos/acme/web/stacks",
+        });
+        expect(rest.status).toBe(200);
+        expect(requests).toHaveLength(2);
+      }).pipe(Effect.provide(layer));
+    },
+  );
 
   it.effect("traces the query hash and quota, never the variables, token or URL", () => {
     const spans: Array<Tracer.NativeSpan> = [];
@@ -205,29 +225,59 @@ describe("GitHubGraphQlAuth", () => {
     }).pipe(Effect.provide(layer), Effect.withTracer(tracer));
   });
 
-  it.effect("reads a 403 secondary limit as a rate limit, and a 401 as a refused token", () => {
-    const answers = [
-      json({ message: "You have exceeded a secondary rate limit." }, { status: 403 }),
-      json({ message: "Bad credentials" }, { status: 401 }),
-      json(
-        { data: null, errors: [{ message: "You have exceeded a secondary rate limit." }] },
-        { status: 403, headers: { "retry-after": "60" } },
-      ),
-    ];
-    const { layer, invalidations } = harness(() => answers.shift()!);
-    return Effect.gen(function* () {
-      yield* TestClock.setTime(NOW);
-      expect((yield* Effect.flip(readStats("github.com")))._tag).toBe("GitHubApiRateLimitError");
-      expect((yield* Effect.flip(readStats("github.example")))._tag).toBe(
-        "GitHubApiAuthenticationError",
-      );
-      expect(yield* Effect.flip(readStats("github.acme.test"))).toMatchObject({
-        _tag: "GitHubApiRateLimitError",
-        retryAt: NOW + 60_000,
-      });
-      expect(invalidations()).toBe(1);
-    }).pipe(Effect.provide(layer));
-  });
+  it.effect(
+    "reads 403 and HTTP 200 secondary limits as short rate limits, and 401 as refused",
+    () => {
+      const hourlyReset = Math.floor(NOW / 1000) + 3_600;
+      const answers = [
+        json(
+          { message: "You have exceeded a secondary rate limit." },
+          {
+            status: 403,
+            headers: {
+              "x-ratelimit-resource": "graphql",
+              "x-ratelimit-limit": "5000",
+              "x-ratelimit-remaining": "2909",
+              "x-ratelimit-reset": String(hourlyReset),
+            },
+          },
+        ),
+        json({ message: "Bad credentials" }, { status: 401 }),
+        json(
+          { data: null, errors: [{ message: "You have exceeded a secondary rate limit." }] },
+          { status: 403, headers: { "retry-after": "60" } },
+        ),
+        json(
+          { data: null, errors: [{ message: "You have exceeded a secondary rate limit." }] },
+          { status: 200 },
+        ),
+      ];
+      const { layer, invalidations } = harness(() => answers.shift()!);
+      return Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const secondary = yield* Effect.flip(readStats("github.com"));
+        expect(secondary).toMatchObject({ _tag: "GitHubApiRateLimitError", resource: "graphql" });
+        expect("retryAt" in secondary ? secondary.retryAt : undefined).toBeUndefined();
+        // Secondary limits fall back to the short 30s cooldown rather than the hourly x-ratelimit-reset.
+        expect(yield* Effect.flip(readStats("github.com", 8))).toMatchObject({
+          _tag: "SourceControlRateLimitPausedError",
+          resource: "graphql",
+          retryAt: NOW + 30_000,
+        });
+        expect((yield* Effect.flip(readStats("github.example")))._tag).toBe(
+          "GitHubApiAuthenticationError",
+        );
+        expect(yield* Effect.flip(readStats("github.acme.test"))).toMatchObject({
+          _tag: "GitHubApiRateLimitError",
+          retryAt: NOW + 60_000,
+        });
+        expect((yield* Effect.flip(readStats("github.twohundred.test")))._tag).toBe(
+          "GitHubApiRateLimitError",
+        );
+        expect(invalidations()).toBe(1);
+      }).pipe(Effect.provide(layer));
+    },
+  );
 
   it.effect("keeps the quota reserve for interactive requests", () => {
     const reset = Math.floor(NOW / 1000) + 600;
