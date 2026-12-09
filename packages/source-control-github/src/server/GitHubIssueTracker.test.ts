@@ -1,17 +1,41 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 
 import * as Redacted from "effect/Redacted";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import * as TestClock from "effect/testing/TestClock";
+import { HttpClient, HttpClientResponse, type HttpClientRequest } from "effect/http";
 import { IssueTemplateList } from "@t3tools/contracts";
+import * as GitHubAppAccess from "./GitHubAppAccess.ts";
 import * as GitHubAppSignIn from "./GitHubAppSignIn.ts";
 import * as GitHubCredentials from "./GitHubCredentials.ts";
 import * as GitHubRest from "./GitHubRest.ts";
 import * as GitHubQuota from "./GitHubQuota.ts";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import * as GitHubIssueTracker from "./GitHubIssueTracker.ts";
+
+const runBatched = <A, E, R>(effect: Effect.Effect<A, E, R>, flushes = 1) =>
+  Effect.gen(function* () {
+    const fiber = yield* Effect.forkChild(effect);
+    for (let i = 0; i < flushes; i++) {
+      yield* TestClock.adjust("10 millis");
+    }
+    return yield* Fiber.join(fiber);
+  });
+
+const aliasData = (data: Record<string, unknown>, index = 0) =>
+  Object.fromEntries(Object.entries(data).map(([key, value]) => [`_${index}_${key}`, value]));
+
+const jsonResponse = (request: HttpClientRequest.HttpClientRequest, body: unknown) =>
+  Effect.succeed(
+    HttpClientResponse.fromWeb(
+      request,
+      new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } }),
+    ),
+  );
 
 const DETAIL_RESPONSE = JSON.stringify({
   data: {
@@ -149,14 +173,16 @@ const decodeVariables = Schema.decodeUnknownSync(
   ),
 );
 
-function transport(httpClient: HttpClient.HttpClient) {
-  return GitHubRest.layer.pipe(
+function transport(httpClient: HttpClient.HttpClient, options?: { readonly appToken?: string }) {
+  return GitHubAppAccess.layer.pipe(
+    Layer.provideMerge(GitHubRest.layer),
     Layer.provideMerge(
       Layer.mergeAll(
         GitHubQuota.layer,
         SourceControlRateLimit.layer,
         Layer.mock(GitHubCredentials.GitHubCredentials)({
           saved: () => Effect.succeedNone,
+          fingerprint: (host, token) => Effect.succeed(`${host}:${token}`),
           get: (host) =>
             Effect.succeed({
               host,
@@ -166,8 +192,11 @@ function transport(httpClient: HttpClient.HttpClient) {
             }),
         }),
         Layer.mock(GitHubAppSignIn.GitHubAppSignIn)({
-          enabled: false,
-          token: () => Effect.succeedNone,
+          enabled: options?.appToken !== undefined,
+          token: () =>
+            options?.appToken === undefined
+              ? Effect.succeedNone
+              : Effect.succeedSome(options.appToken),
           invalidate: () => Effect.void,
         }),
         Layer.succeed(HttpClient.HttpClient, httpClient),
@@ -185,11 +214,16 @@ function tracker(onRequest: (variables: unknown) => void, templateRepository?: u
             return Effect.die("Expected a GraphQL JSON request.");
           const { query, variables } = decodeVariables(new TextDecoder().decode(request.body.body));
           const statusRead = query.includes("query IssueStatuses");
+          const aliased = query.includes("_0_repository:");
           if (!statusRead) onRequest(variables);
           const body = statusRead
             ? JSON.stringify(NO_STATUSES)
             : templateRepository !== undefined
-              ? JSON.stringify({ data: { repository: templateRepository } })
+              ? JSON.stringify({
+                  data: aliased
+                    ? { _0_repository: templateRepository }
+                    : { repository: templateRepository },
+                })
               : "labelsCursor" in variables
                 ? JSON.stringify({
                     data: {
@@ -216,7 +250,9 @@ function tracker(onRequest: (variables: unknown) => void, templateRepository?: u
                       },
                     },
                   })
-                : DETAIL_RESPONSE;
+                : aliased
+                  ? JSON.stringify({ data: aliasData(JSON.parse(DETAIL_RESPONSE).data) })
+                  : DETAIL_RESPONSE;
           return Effect.succeed(
             HttpClientResponse.fromWeb(
               request,
@@ -246,19 +282,19 @@ describe("GitHubIssueTracker", () => {
       const found = yield* tracker((input) => requests.push(input), {
         issue: { number: 42, title: "Fixture issue", url },
       });
-      expect(yield* found.getIssueLink(target)).toEqual({
+      expect(yield* runBatched(found.getIssueLink(target))).toEqual({
         displayKey: "#42",
         title: "Fixture issue",
         url,
       });
 
       const missing = yield* tracker((input) => requests.push(input), { issue: null });
-      expect(yield* Effect.flip(missing.getIssueLink(target))).toMatchObject({
+      expect(yield* runBatched(Effect.flip(missing.getIssueLink(target)))).toMatchObject({
         reason: "not-found",
       });
       expect(requests).toEqual([
-        { owner: "acme", name: "web", number: 42 },
-        { owner: "acme", name: "web", number: 42 },
+        { _0_owner: "acme", _0_name: "web", _0_number: 42 },
+        { _0_owner: "acme", _0_name: "web", _0_number: 42 },
       ]);
     }),
   );
@@ -483,7 +519,7 @@ describe("GitHubIssueTracker", () => {
               viewerCanSetStatus: false,
               status: planningStatuses.nodes[1],
             });
-            response = fixture;
+            response = { data: aliasData(fixture.data) };
           } else if (operation === "IssueStatuses") {
             response = {
               data: {
@@ -518,7 +554,7 @@ describe("GitHubIssueTracker", () => {
       const api = yield* GitHubIssueTracker.make.pipe(Effect.provide(transport(http)));
       const target = { cwd: "/w", host: "github.com", scope: "acme/web", key: "42" };
 
-      const issue = yield* api.getIssue(target);
+      const issue = yield* runBatched(api.getIssue(target));
       expect(issue.state).toEqual({ category: "open", name: "In review" });
       expect(issue.states).toEqual([
         { category: "open", name: "Backlog" },
@@ -567,7 +603,7 @@ describe("GitHubIssueTracker", () => {
                 errors: [{ message: "Field 'status' doesn't exist on type 'Issue'" }],
               }
             : operation === "IssueDetail"
-              ? detail
+              ? { data: aliasData(detail.data) }
               : { data: { search: { pageInfo: page, nodes: [] } } };
         return Effect.succeed(
           HttpClientResponse.fromWeb(
@@ -589,12 +625,15 @@ describe("GitHubIssueTracker", () => {
         limit: 10,
       });
       expect(listing.items).toEqual([]);
-      const issue = yield* api.getIssue({
-        cwd: "/w",
-        host: "github.com",
-        scope: "acme/web",
-        key: "42",
-      });
+      const issue = yield* runBatched(
+        api.getIssue({
+          cwd: "/w",
+          host: "github.com",
+          scope: "acme/web",
+          key: "42",
+        }),
+        2,
+      );
       expect(issue.key).toBe("42");
       expect(operations).toEqual([
         "IssueSearchWithStatus",
@@ -806,14 +845,16 @@ body:
       const api = yield* tracker((variables) => {
         seen.push(variables);
       });
-      const issue = yield* api.getIssue({
-        cwd: "/w",
-        host: "github.com",
-        scope: "acme/web",
-        key: "42",
-      });
+      const issue = yield* runBatched(
+        api.getIssue({
+          cwd: "/w",
+          host: "github.com",
+          scope: "acme/web",
+          key: "42",
+        }),
+      );
       expect(seen).toEqual([
-        { owner: "acme", name: "web", number: 42 },
+        { _0_owner: "acme", _0_name: "web", _0_number: 42 },
         {
           owner: "acme",
           name: "web",
@@ -902,5 +943,207 @@ body:
         },
       });
     }),
+  );
+
+  it.effect(
+    "batches detail and link reads with chunking, NOT_FOUND isolation, status fallback, and credential separation",
+    () =>
+      Effect.gen(function* () {
+        const page = { hasNextPage: false, endCursor: null };
+        const makeDetailSlice = (number: number, paginated = false) => {
+          const parsed = JSON.parse(DETAIL_RESPONSE).data;
+          Object.assign(parsed.repository.issue, {
+            number,
+            title: `Issue #${number}`,
+            url: `https://github.com/acme/web/issues/${number}`,
+            ...(paginated
+              ? {}
+              : {
+                  labels: { pageInfo: page, nodes: [{ name: "bug", color: "d73a4a" }] },
+                  closedByPullRequestsReferences: { pageInfo: page, nodes: [] },
+                }),
+          });
+          return parsed as Record<string, unknown>;
+        };
+        const aliasedResponse = (
+          variables: Record<string, unknown>,
+          onSlice: (
+            index: number,
+            number: number,
+          ) => {
+            readonly data: Record<string, unknown>;
+            readonly error?: Record<string, unknown>;
+          },
+        ) => {
+          const data: Record<string, unknown> = {};
+          const errors: Array<Record<string, unknown>> = [];
+          for (let index = 0; `_${index}_number` in variables; index++) {
+            const slice = onSlice(index, Number(variables[`_${index}_number`]));
+            Object.assign(data, slice.data);
+            if (slice.error !== undefined) errors.push(slice.error);
+          }
+          return errors.length > 0 ? { data, errors } : { data };
+        };
+
+        const batches: Array<{
+          readonly op: string;
+          readonly size: number;
+          readonly auth: string | undefined;
+        }> = [];
+        let refuseStatus = false;
+        const http = HttpClient.make((request) => {
+          if (request.url.endsWith("/user/installations?per_page=100&page=1")) {
+            return jsonResponse(request, {
+              installations: [
+                { id: 1, repository_selection: "selected", account: { login: "acme" } },
+              ],
+            });
+          }
+          if (request.url.endsWith("/user/installations/1/repositories?per_page=100&page=1")) {
+            return jsonResponse(request, { repositories: [{ full_name: "acme/web" }] });
+          }
+          if (request.body._tag !== "Uint8Array") return Effect.die("Expected a JSON request.");
+          const { query, variables } = decodeVariables(new TextDecoder().decode(request.body.body));
+          const op = query.match(/query\s+(\w+)/)?.[1] ?? "";
+          let size = 0;
+          while (`_${size}_number` in variables) size++;
+          batches.push({ op, size, auth: request.headers["authorization"] });
+
+          if (op === "IssueDetailWithStatus" && refuseStatus) {
+            return jsonResponse(request, {
+              data: null,
+              errors: [{ message: "Field 'status' doesn't exist on type 'Issue'" }],
+            });
+          }
+          if (op === "IssueDetailWithStatus" || op === "IssueDetail") {
+            return jsonResponse(
+              request,
+              aliasedResponse(variables, (index, number) =>
+                number === 999
+                  ? {
+                      data: {
+                        [`_${index}_viewer`]: { login: "julius" },
+                        [`_${index}_repository`]: {
+                          viewerPermission: "TRIAGE",
+                          planningStatuses: null,
+                          issue: null,
+                        },
+                      },
+                      error: {
+                        type: "NOT_FOUND",
+                        path: [`_${index}_repository`, "issue"],
+                        message: "Could not resolve to an Issue with the number of 999.",
+                      },
+                    }
+                  : { data: aliasData(makeDetailSlice(number, number === 42), index) },
+              ),
+            );
+          }
+          if (op === "IssueCollections") {
+            return jsonResponse(request, {
+              data: {
+                repository: {
+                  issue: {
+                    labels: { pageInfo: page, nodes: [{ name: "needs repro", color: "ffffff" }] },
+                    closedByPullRequestsReferences: { pageInfo: page, nodes: [] },
+                  },
+                },
+              },
+            });
+          }
+          return jsonResponse(
+            request,
+            aliasedResponse(variables, (index, number) =>
+              number === 999
+                ? {
+                    data: { [`_${index}_repository`]: { issue: null } },
+                    error: {
+                      type: "NOT_FOUND",
+                      path: [`_${index}_repository`, "issue"],
+                      message: "Could not resolve to an Issue with the number of 999.",
+                    },
+                  }
+                : {
+                    data: {
+                      [`_${index}_repository`]: {
+                        issue: {
+                          number,
+                          title: `Link #${number}`,
+                          url: `https://github.com/acme/web/issues/${number}`,
+                        },
+                      },
+                    },
+                  },
+            ),
+          );
+        });
+
+        const api = yield* GitHubIssueTracker.make.pipe(
+          Effect.provide(transport(http, { appToken: "app-token" })),
+        );
+        const base = { cwd: "/w", host: "github.com", scope: "acme/web" };
+
+        // 9 concurrent reads chunk into 8 + 1 aliases while isolating NOT_FOUND and paginating #42.
+        const detailKeys = ["42", "43", "44", "45", "46", "47", "48", "999", "49"];
+        const detailResults = yield* runBatched(
+          Effect.forEach(detailKeys, (key) => api.getIssue({ ...base, key }).pipe(Effect.result), {
+            concurrency: "unbounded",
+          }),
+        );
+        expect(
+          Result.isSuccess(detailResults[0]!) &&
+            detailResults[0].success.labels.map((label) => label.name),
+        ).toEqual(["bug", "needs repro"]);
+        expect(Result.isFailure(detailResults[7]!) && detailResults[7].failure.reason).toBe(
+          "not-found",
+        );
+        expect(Result.isSuccess(detailResults[8]!) && detailResults[8].success.title).toBe(
+          "Issue #49",
+        );
+        const detailBatches = batches.filter((entry) => entry.op === "IssueDetailWithStatus");
+        expect(detailBatches.map((entry) => entry.size).toSorted((a, b) => a - b)).toEqual([1, 8]);
+        expect(batches.filter((entry) => entry.op === "IssueCollections")).toHaveLength(1);
+
+        // Concurrent link reads batch into one request (and separate App vs personal credentials).
+        batches.length = 0;
+        const linkResults = yield* runBatched(
+          Effect.all(
+            [
+              api.getIssueLink!({ ...base, key: "42" }).pipe(Effect.result),
+              api.getIssueLink!({ ...base, key: "999" }).pipe(Effect.result),
+              api.getIssueLink!({ ...base, scope: "other/private", key: "7" }).pipe(Effect.result),
+            ],
+            { concurrency: "unbounded" },
+          ),
+        );
+        expect(Result.isSuccess(linkResults[0]!) && linkResults[0].success.title).toBe("Link #42");
+        expect(Result.isFailure(linkResults[1]!) && linkResults[1].failure.reason).toBe(
+          "not-found",
+        );
+        expect(Result.isSuccess(linkResults[2]!) && linkResults[2].success.title).toBe("Link #7");
+        expect(
+          batches
+            .map(({ op, size, auth }) => [op, size, auth])
+            .toSorted((a, b) => String(a[2]).localeCompare(String(b[2]))),
+        ).toEqual([
+          ["IssueLinkMetadata", 2, "Bearer app-token"],
+          ["IssueLinkMetadata", 1, "Bearer test-token"],
+        ]);
+
+        // Status refusal coalesces all slices into one fallback IssueDetail batch.
+        batches.length = 0;
+        refuseStatus = true;
+        const fallbackResults = yield* runBatched(
+          Effect.forEach(["51", "52"], (key) => api.getIssue({ ...base, key }), {
+            concurrency: "unbounded",
+          }),
+          2,
+        );
+        expect(fallbackResults.map((item) => item.key)).toEqual(["51", "52"]);
+        expect(batches.map(({ op, size }) => [op, size])).toEqual([
+          ["IssueDetailWithStatus", 2],
+          ["IssueDetail", 2],
+        ]);
+      }),
   );
 });
