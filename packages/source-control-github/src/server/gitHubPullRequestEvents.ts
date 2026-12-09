@@ -1,3 +1,4 @@
+import type { ProviderChangeRequestEventKind } from "@t3tools/source-control-core/server/PullRequestProvider";
 import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
@@ -6,20 +7,21 @@ import * as Option from "effect/Option";
 import * as Random from "effect/Random";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as Sse from "effect/encoding/Sse";
 import { HttpClient, HttpClientRequest } from "effect/http";
 
 import * as GitHubRest from "./GitHubRest.ts";
 
-/** Readers fetch the pull request on every event, so check suites' conclusions go unused. */
-const EVENT_TYPES = [
-  "com.github.pull_request.review.submitted.v1",
-  "com.github.pull_request.head.changed.v1",
-  "com.github.pull_request.state.changed.v1",
-  "com.github.pull_request.merge_conflict.v1",
-  "com.github.pull_request.check_suite.status.changed.v1",
-];
+const EVENT_KIND_BY_TYPE: Readonly<Record<string, ProviderChangeRequestEventKind>> = {
+  "com.github.pull_request.review.submitted.v1": "remarks",
+  "com.github.pull_request.head.changed.v1": "head",
+  "com.github.pull_request.state.changed.v1": "state",
+  "com.github.pull_request.merge_conflict.v1": "conflict",
+  "com.github.pull_request.check_suite.status.changed.v1": "checks",
+};
+const EVENT_TYPES = Object.keys(EVENT_KIND_BY_TYPE);
 const API_ORIGIN = "https://api.github.com";
 /** GitHub sends a keep-alive at least every 15 seconds while a stream is idle. */
 const SILENCE_LIMIT = Duration.seconds(45);
@@ -31,6 +33,9 @@ const REFUSED_PAUSE = Duration.hours(1);
 const LIMIT_PAUSE = Duration.minutes(10);
 const MAX_FAILURES = 6;
 const MAX_BACKOFF_MS = 60_000;
+/** Consecutive 404s on distinct PRs before concluding the host/account lacks event streams. */
+const UNSUPPORTED_NOT_FOUND_THRESHOLD = 3;
+const UNSUPPORTED_HOST_STATUSES = new Set([403, 405, 410, 501]);
 
 const Subscription = Schema.Struct({
   id: Schema.Union([Schema.String, Schema.Number]),
@@ -46,12 +51,18 @@ const decodeStreamEnd = Schema.decodeUnknownOption(
  * How a connection ended. `renew` means the subscription expired or lost access, and `personal`
  * that the app's token was refused where the user's own may still read.
  */
-type Ending = "reconnect" | "renew" | "personal" | "stop";
+type EndingKind = "reconnect" | "renew" | "personal" | "stop";
+interface Ending {
+  readonly _tag: "ending";
+  readonly kind: EndingKind;
+}
+
+const ending = (kind: EndingKind): Ending => ({ _tag: "ending", kind });
 
 const endingOf = (data: string): Ending =>
   Option.match(decodeStreamEnd(data), {
-    onNone: () => "reconnect",
-    onSome: ({ outcome }) => (outcome === "subscription_ended" ? "renew" : "reconnect"),
+    onNone: () => ending("reconnect"),
+    onSome: ({ outcome }) => ending(outcome === "subscription_ended" ? "renew" : "reconnect"),
   });
 
 export interface PullRequestEventsInput {
@@ -61,56 +72,97 @@ export interface PullRequestEventsInput {
 }
 
 /**
- * Emits when a connection opens, so a reader catches up on what it missed, then once per change
- * GitHub reports. Ends quietly when GitHub refuses the subscription; the caller polls meanwhile.
+ * Emits `"opened"` when a connection opens, so a reader catches up on what it missed, then a
+ * targeted category per change GitHub reports, and `"disconnected"` if an active connection drops
+ * into reconnect backoff. Ends quietly when GitHub refuses the subscription; the caller polls.
  */
 export const make = Effect.gen(function* () {
   const rest = yield* GitHubRest.GitHubRest;
   const httpClient = yield* HttpClient.HttpClient;
   /** Keyed by host for account-wide refusals, and by pull request for one it cannot read. */
-  const pausedUntil = new Map<string, number>();
+  const refusedUntil = new Map<string, number>();
+  /** Keyed by host for 422 subscription-slot exhaustion; cleared early when a watch unsubscribes. */
+  const limitUntil = new Map<string, number>();
+  /** Hosts where at least one subscription succeeded, distinguishing per-PR 404s from unsupported accounts. */
+  const supportedHosts = new Set<string>();
+  const consecutiveNotFound = new Map<string, number>();
+  // Serialize subscription POSTs so caller priority order is respected and one 403/422 stops the burst.
+  const subscribeGate = Semaphore.makeUnsafe(1);
+
+  const resourceUrlOf = (input: PullRequestEventsInput) =>
+    `https://${input.host}/${input.repository}/pull/${input.number}`;
+
+  const pauseRefused = (key: string, now: number) =>
+    Effect.sync(() => refusedUntil.set(key, now + Duration.toMillis(REFUSED_PAUSE)));
+
+  const pauseLimit = (host: string, now: number) =>
+    Effect.sync(() => limitUntil.set(host, now + Duration.toMillis(LIMIT_PAUSE)));
 
   const subscribe = Effect.fn("GitHubPullRequestEvents.subscribe")(function* (
     input: PullRequestEventsInput,
   ) {
-    const resourceUrl = `https://${input.host}/${input.repository}/pull/${input.number}`;
-    const now = yield* Clock.currentTimeMillis;
-    if (Math.max(pausedUntil.get(input.host) ?? 0, pausedUntil.get(resourceUrl) ?? 0) > now) {
-      return Option.none();
-    }
-    const pause = (key: string, duration: Duration.Duration) =>
-      Effect.sync(() => pausedUntil.set(key, now + Duration.toMillis(duration)));
-    const response = yield* rest
-      .rest({
-        host: input.host,
-        operation: "subscribePullRequestEvents",
-        method: "POST",
-        path: "event-subscriptions",
-        body: { resource_url: resourceUrl, event_types: EVENT_TYPES },
-      })
-      .pipe(
-        Effect.asSome,
-        Effect.catchTags({
-          GitHubApiNotFoundError: () =>
-            pause(resourceUrl, REFUSED_PAUSE).pipe(Effect.as(Option.none())),
-          GitHubApiResponseError: (error) =>
-            (error.status === 403
-              ? pause(input.host, REFUSED_PAUSE)
-              : error.status === 422
-                ? pause(input.host, LIMIT_PAUSE)
-                : Effect.void
-            ).pipe(Effect.as(Option.none())),
-        }),
-        Effect.catch((error) =>
-          Effect.logDebug("pull request event subscription failed", { error }).pipe(
-            Effect.as(Option.none()),
-          ),
-        ),
-      );
-    if (Option.isNone(response)) return Option.none();
-    // The stream request carries the token, so its URL must stay on GitHub's API.
-    return decodeSubscription(response.value.body).pipe(
-      Option.filter(({ events_url }) => URL.parse(events_url)?.origin === API_ORIGIN),
+    return yield* subscribeGate.withPermit(
+      Effect.gen(function* () {
+        const resourceUrl = resourceUrlOf(input);
+        const now = yield* Clock.currentTimeMillis;
+        if (
+          Math.max(
+            refusedUntil.get(input.host) ?? 0,
+            refusedUntil.get(resourceUrl) ?? 0,
+            limitUntil.get(input.host) ?? 0,
+          ) > now
+        ) {
+          return Option.none();
+        }
+        const response = yield* rest
+          .rest({
+            host: input.host,
+            operation: "subscribePullRequestEvents",
+            method: "POST",
+            path: "event-subscriptions",
+            body: { resource_url: resourceUrl, event_types: EVENT_TYPES },
+          })
+          .pipe(
+            Effect.asSome,
+            Effect.catchTags({
+              GitHubApiNotFoundError: () =>
+                Effect.sync(() => {
+                  refusedUntil.set(resourceUrl, now + Duration.toMillis(REFUSED_PAUSE));
+                  if (!supportedHosts.has(input.host)) {
+                    const count = (consecutiveNotFound.get(input.host) ?? 0) + 1;
+                    consecutiveNotFound.set(input.host, count);
+                    if (count >= UNSUPPORTED_NOT_FOUND_THRESHOLD) {
+                      consecutiveNotFound.delete(input.host);
+                      refusedUntil.set(input.host, now + Duration.toMillis(REFUSED_PAUSE));
+                    }
+                  }
+                  return Option.none();
+                }),
+              GitHubApiResponseError: (error) =>
+                (UNSUPPORTED_HOST_STATUSES.has(error.status)
+                  ? pauseRefused(input.host, now)
+                  : error.status === 422
+                    ? pauseLimit(input.host, now)
+                    : Effect.void
+                ).pipe(Effect.as(Option.none())),
+            }),
+            Effect.catch((error) =>
+              Effect.logDebug("pull request event subscription failed", { error }).pipe(
+                Effect.as(Option.none()),
+              ),
+            ),
+          );
+        if (Option.isNone(response)) return Option.none();
+        // The stream request carries the token, so its URL must stay on GitHub's API.
+        return decodeSubscription(response.value.body).pipe(
+          Option.filter(({ events_url }) => URL.parse(events_url)?.origin === API_ORIGIN),
+          Option.tap(() => {
+            supportedHosts.add(input.host);
+            consecutiveNotFound.delete(input.host);
+            return Option.some(undefined);
+          }),
+        );
+      }),
     );
   });
 
@@ -125,18 +177,22 @@ export const make = Effect.gen(function* () {
         method: "DELETE",
         path: `event-subscriptions/${encodeURIComponent(String(id))}`,
       })
-      .pipe(Effect.ignore);
+      .pipe(
+        // Deleting a subscription frees a slot immediately under the per-account 422 limit.
+        Effect.tap(() => Effect.sync(() => limitUntil.delete(host))),
+        Effect.ignore,
+      );
   });
 
-  /** One SSE connection: "changed" when it opens and per event, and last, how it ended. */
+  /** One SSE connection: `"opened"`, typed change categories, and last, how it ended. */
   const connection = (
-    host: string,
+    input: PullRequestEventsInput,
     eventsUrl: string,
     personal: boolean,
-  ): Stream.Stream<"changed" | Ending> =>
+  ): Stream.Stream<ProviderChangeRequestEventKind | Ending> =>
     Stream.unwrap(
       Effect.gen(function* () {
-        const held = yield* rest.credential(host, { personal });
+        const held = yield* rest.credential(input.host, { personal });
         const response = yield* (
           httpClient
             .execute(
@@ -153,27 +209,32 @@ export const make = Effect.gen(function* () {
             .pipe(Effect.provideService(HttpClient.TracerDisabledWhen, () => true))
         );
         if (response.status === 403 || response.status === 404) {
-          return Stream.succeed<Ending>(held.source === "app" ? "personal" : "stop");
+          if (held.source === "app") return Stream.succeed(ending("personal"));
+          const now = yield* Clock.currentTimeMillis;
+          yield* pauseRefused(response.status === 403 ? input.host : resourceUrlOf(input), now);
+          return Stream.succeed(ending("stop"));
         }
-        if (response.status !== 200) return Stream.succeed<Ending>("reconnect");
+        if (response.status !== 200) return Stream.succeed(ending("reconnect"));
         return response.stream.pipe(
           Stream.timeoutOrElse({ duration: SILENCE_LIMIT, orElse: () => Stream.fail("silent") }),
           Stream.decodeText,
           Stream.pipeThroughChannel(Sse.decode()),
-          Stream.map((frame): "changed" | Ending =>
-            frame.event === "github.stream.end" ? endingOf(frame.data) : "changed",
+          Stream.map((frame): ProviderChangeRequestEventKind | Ending =>
+            frame.event === "github.stream.end"
+              ? endingOf(frame.data)
+              : (EVENT_KIND_BY_TYPE[frame.event] ?? "unknown"),
           ),
-          Stream.prepend(["changed" as const]),
+          Stream.prepend<ProviderChangeRequestEventKind | Ending>(["opened"]),
           // A close without GitHub's end frame is reconnected like one with it.
-          Stream.concat(Stream.succeed<Ending>("reconnect")),
-          Stream.takeUntil((element) => element !== "changed"),
+          Stream.concat(Stream.succeed(ending("reconnect"))),
+          Stream.takeUntil((element) => typeof element !== "string"),
         );
       }),
     ).pipe(
       Stream.catchCause((cause) =>
         Stream.fromEffect(
           Effect.logDebug("pull request event stream failed", { cause }).pipe(
-            Effect.as<Ending>("reconnect"),
+            Effect.as(ending("reconnect")),
           ),
         ),
       ),
@@ -186,7 +247,7 @@ export const make = Effect.gen(function* () {
     );
   });
 
-  return (input: PullRequestEventsInput): Stream.Stream<void> => {
+  return (input: PullRequestEventsInput): Stream.Stream<ProviderChangeRequestEventKind> => {
     const target = { ...input, host: normalizeHost(input.host) };
     if (target.host !== "github.com") return Stream.empty;
 
@@ -196,19 +257,21 @@ export const make = Effect.gen(function* () {
       eventsUrl: string,
       personal: boolean,
       failuresSoFar: number,
-    ): Stream.Stream<void> =>
+    ): Stream.Stream<ProviderChangeRequestEventKind> =>
       Stream.unwrap(
         Clock.currentTimeMillis.pipe(
           Effect.map((openedAt) => {
-            let ending: Ending = "reconnect";
+            let reason: EndingKind = "reconnect";
+            let opened = false;
             let changes = 0;
-            return connection(target.host, eventsUrl, personal).pipe(
+            return connection(target, eventsUrl, personal).pipe(
               Stream.flatMap((element) => {
-                if (element === "changed") {
+                if (typeof element === "string") {
+                  if (element === "opened") opened = true;
                   changes += 1;
-                  return Stream.succeed(undefined);
+                  return Stream.succeed(element);
                 }
-                ending = element;
+                reason = element.kind;
                 return Stream.empty;
               }),
               Stream.concat(
@@ -219,12 +282,15 @@ export const make = Effect.gen(function* () {
                       const healthy =
                         changes > 1 || closedAt - openedAt >= Duration.toMillis(HEALTHY_AFTER);
                       const failures = healthy ? 0 : failuresSoFar + 1;
-                      switch (ending) {
+                      const disconnect = opened
+                        ? Stream.succeed<ProviderChangeRequestEventKind>("disconnected")
+                        : Stream.empty;
+                      switch (reason) {
                         case "stop":
                           return Stream.empty;
                         case "renew":
                           session.renew = true;
-                          return Stream.empty;
+                          return disconnect;
                         case "personal":
                           return personal
                             ? Stream.empty
@@ -232,7 +298,8 @@ export const make = Effect.gen(function* () {
                         case "reconnect":
                           return failures > MAX_FAILURES
                             ? Stream.empty
-                            : Stream.fromEffectDrain(backoff(failures)).pipe(
+                            : disconnect.pipe(
+                                Stream.concat(Stream.fromEffectDrain(backoff(failures))),
                                 Stream.concat(follow(session, eventsUrl, personal, failures)),
                               );
                       }
@@ -246,7 +313,9 @@ export const make = Effect.gen(function* () {
       );
 
     /** One subscription, deleted once its stream has closed. */
-    const subscription = (session: { renew: boolean }): Stream.Stream<void> =>
+    const subscription = (session: {
+      renew: boolean;
+    }): Stream.Stream<ProviderChangeRequestEventKind> =>
       Stream.unwrap(
         Effect.acquireRelease(subscribe(target), (held) =>
           Option.isSome(held) ? unsubscribe(target.host, held.value.id) : Effect.void,
@@ -260,7 +329,7 @@ export const make = Effect.gen(function* () {
         ),
       );
 
-    const subscribed = (): Stream.Stream<void> =>
+    const subscribed = (): Stream.Stream<ProviderChangeRequestEventKind> =>
       Stream.suspend(() => {
         const session = { renew: false };
         return subscription(session).pipe(
@@ -274,12 +343,6 @@ export const make = Effect.gen(function* () {
         );
       });
 
-    // Event streams are a GitHub preview, so only the app sign-in, itself opt-in, uses them.
-    return Stream.unwrap(
-      rest.appCredential(target.host).pipe(
-        Effect.map((app) => (Option.isSome(app) ? subscribed() : Stream.empty)),
-        Effect.orElseSucceed(() => Stream.empty),
-      ),
-    );
+    return subscribed();
   };
 });

@@ -95,6 +95,7 @@ import * as SourceControlRateLimit from "@t3tools/source-control-core/server/Sou
 import {
   type ProviderChangeRequest,
   type ProviderChangeRequestDetail,
+  type ProviderChangeRequestEventKind,
   type ProviderCheckLog,
   type ProviderCheckRerun,
   type ProviderDiffFilePaths,
@@ -265,7 +266,7 @@ export class PullRequestService extends Context.Service<
       input: PullRequestRef,
     ) => Effect.Effect<PullRequestActivity, PullRequestError>;
     /** Emits when the host reports a change; empty where the host has no event feed. */
-    readonly changes: (input: PullRequestRef) => Stream.Stream<void>;
+    readonly changes: (input: PullRequestRef) => Stream.Stream<ProviderChangeRequestEventKind>;
     /** Whether the project's checkout is on a forge T3 reads change requests from. */
     readonly servesProject: (projectId: ProjectId) => Effect.Effect<boolean>;
     /** The project as `servesProject` sees it: identity resolved, its forge refined. */

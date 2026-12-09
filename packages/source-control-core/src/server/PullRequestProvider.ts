@@ -80,6 +80,17 @@ export interface ProviderChangeRequestWatchFingerprint {
   readonly coversDetail?: boolean;
 }
 
+/** Event stream signal: `"opened"` / `"disconnected"` mark liveness; others narrow what to reread. */
+export type ProviderChangeRequestEventKind =
+  | "opened"
+  | "disconnected"
+  | "checks"
+  | "remarks"
+  | "state"
+  | "head"
+  | "conflict"
+  | "unknown";
+
 export interface PullRequestProviderFailure {
   readonly reason: PullRequestProviderError["reason"];
   readonly retryAt?: number | undefined;
@@ -486,7 +497,7 @@ export interface PullRequestProviderApi {
    */
   readonly changeRequestEvents?: (
     input: ProviderRepositoryRef & { readonly number: number },
-  ) => Stream.Stream<void>;
+  ) => Stream.Stream<ProviderChangeRequestEventKind>;
 
   readonly getChangeRequestStack?: (
     input: ProviderRepositoryRef & { readonly includeDetails?: boolean; readonly number: number },

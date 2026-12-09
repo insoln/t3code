@@ -1,4 +1,5 @@
 import { assert, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
@@ -45,7 +46,7 @@ function fakeRest(
           ),
     credential: (_host, options) =>
       Effect.succeed(
-        options?.personal === true
+        !signedIn || options?.personal === true
           ? { token: Redacted.make("user-token"), fingerprint: "user", source: "gh" as const }
           : { token: Redacted.make("app-token"), fingerprint: "app", source: "app" as const },
       ),
@@ -85,6 +86,8 @@ it.effect("follows a pull request across a refused app token, reconnects, and re
         new Response(
           sse(
             ["com.github.pull_request.head.changed.v1", "{}"],
+            ["com.github.pull_request.check_suite.status.changed.v1", "{}"],
+            ["com.github.pull_request.review.submitted.v1", "{}"],
             ["github.stream.end", '{"outcome":"reconnect","reason":"shutdown"}'],
           ),
         ),
@@ -102,10 +105,18 @@ it.effect("follows a pull request across a refused app token, reconnects, and re
     );
 
     const events = yield* eventsOf(rest, httpClient);
-    const fiber = yield* events(target).pipe(Stream.take(4), Stream.runCount, Effect.forkChild);
+    const fiber = yield* events(target).pipe(Stream.take(8), Stream.runCollect, Effect.forkChild);
     yield* TestClock.adjust("5 minutes");
-    // An open per connection plus the head change.
-    assert.equal(yield* Fiber.join(fiber), 4);
+    assert.deepEqual(yield* Fiber.join(fiber), [
+      "opened",
+      "head",
+      "checks",
+      "remarks",
+      "disconnected",
+      "opened",
+      "disconnected",
+      "opened",
+    ]);
 
     assert.deepEqual(connections, [
       "https://api.github.com/event-subscriptions/1/events Bearer app-token",
@@ -139,58 +150,169 @@ it.effect("gives up on a silent stream and deletes its subscription", () =>
       }),
     );
     const events = yield* eventsOf(rest, httpClient);
-    const fiber = yield* events(target).pipe(Stream.runCount, Effect.forkChild);
+    const fiber = yield* events(target).pipe(Stream.runCollect, Effect.forkChild);
     yield* TestClock.adjust("15 minutes");
 
-    assert.equal(yield* Fiber.join(fiber), 7, "one catch-up read per connection");
+    const emitted = yield* Fiber.join(fiber);
+    assert.equal(
+      emitted.filter((kind) => kind === "opened").length,
+      7,
+      "one catch-up read per connection",
+    );
+    assert.equal(emitted.filter((kind) => kind === "disconnected").length, 6);
     assert.equal(connections, 7);
     assert.equal(posts.length, 1);
     assert.deepEqual(deletes, ["event-subscriptions/1"]);
   }),
 );
 
-it.effect("leaves users without the app sign-in, other hosts, and refusals to polling", () =>
-  Effect.gen(function* () {
-    const httpClient = HttpClient.make(() => Effect.die("no stream without a subscription"));
-    const signedOut = fakeRest(subscription, false);
-    assert.equal(yield* Stream.runCount((yield* eventsOf(signedOut.rest, httpClient))(target)), 0);
-    assert.equal(signedOut.posts.length, 0);
-
-    const signedIn = fakeRest(subscription);
-    const enterprise = { ...target, host: "ghe.example.com" };
-    assert.equal(
-      yield* Stream.runCount((yield* eventsOf(signedIn.rest, httpClient))(enterprise)),
-      0,
-    );
-    assert.equal(signedIn.posts.length, 0);
-
-    const refused = fakeRest(() =>
-      Effect.fail(
-        new GitHubApiResponseError({
-          host: "github.com",
-          operation: "subscribePullRequestEvents",
-          status: 403,
+it.effect(
+  "subscribes with non-app credentials and falls back cleanly on refusals and 422 limits",
+  () =>
+    Effect.gen(function* () {
+      const personal = fakeRest(subscription, false);
+      const personalConnections: Array<string> = [];
+      const personalClient = HttpClient.make((request) =>
+        Effect.sync(() => {
+          personalConnections.push(`${request.url} ${request.headers.authorization}`);
+          return HttpClientResponse.fromWeb(
+            request,
+            new Response(sse(["com.github.pull_request.check_suite.status.changed.v1", "{}"])),
+          );
         }),
-      ),
-    );
-    const events = yield* eventsOf(refused.rest, httpClient);
-    assert.equal(yield* Stream.runCount(events(target)), 0);
-    assert.equal(yield* Stream.runCount(events({ ...target, number: 16 })), 0);
-    assert.equal(refused.posts.length, 1, "a refused account is not asked again for an hour");
-    yield* TestClock.adjust("61 minutes");
-    assert.equal(yield* Stream.runCount(events(target)), 0);
-    assert.equal(refused.posts.length, 2);
+      );
+      const personalEvents = yield* eventsOf(personal.rest, personalClient);
+      assert.deepEqual(yield* personalEvents(target).pipe(Stream.take(2), Stream.runCollect), [
+        "opened",
+        "checks",
+      ]);
+      assert.deepEqual(personalConnections, [
+        "https://api.github.com/event-subscriptions/1/events Bearer user-token",
+      ]);
+      assert.deepEqual(personal.deletes, ["event-subscriptions/1"]);
 
-    const missing = fakeRest(() =>
-      Effect.fail(
-        new GitHubApiNotFoundError({ host: "github.com", operation: "subscribePullRequestEvents" }),
-      ),
-    );
-    const missingEvents = yield* eventsOf(missing.rest, httpClient);
-    assert.equal(yield* Stream.runCount(missingEvents(target)), 0);
-    assert.equal(yield* Stream.runCount(missingEvents(target)), 0);
-    assert.equal(missing.posts.length, 1, "a pull request it cannot see is not asked again");
-    assert.equal(yield* Stream.runCount(missingEvents({ ...target, number: 16 })), 0);
-    assert.equal(missing.posts.length, 2, "other pull requests on the host still subscribe");
-  }),
+      // Non-app credential refused at SSE connection deletes subscription and pauses the host.
+      const personalRefused = fakeRest(subscription, false);
+      const personalRefusedClient = HttpClient.make((request) =>
+        Effect.sync(() => HttpClientResponse.fromWeb(request, new Response(null, { status: 403 }))),
+      );
+      const personalRefusedEvents = yield* eventsOf(personalRefused.rest, personalRefusedClient);
+      assert.equal(yield* Stream.runCount(personalRefusedEvents(target)), 0);
+      assert.equal(yield* Stream.runCount(personalRefusedEvents({ ...target, number: 16 })), 0);
+      assert.equal(personalRefused.posts.length, 1);
+      assert.deepEqual(personalRefused.deletes, ["event-subscriptions/1"]);
+
+      const httpClient = HttpClient.make(() => Effect.die("no stream without a subscription"));
+      const signedIn = fakeRest(subscription);
+      const enterprise = { ...target, host: "ghe.example.com" };
+      assert.equal(
+        yield* Stream.runCount((yield* eventsOf(signedIn.rest, httpClient))(enterprise)),
+        0,
+      );
+      assert.equal(signedIn.posts.length, 0);
+
+      const refused = fakeRest(() =>
+        Effect.fail(
+          new GitHubApiResponseError({
+            host: "github.com",
+            operation: "subscribePullRequestEvents",
+            status: 403,
+          }),
+        ),
+      );
+      const events = yield* eventsOf(refused.rest, httpClient);
+      assert.equal(yield* Stream.runCount(events(target)), 0);
+      assert.equal(yield* Stream.runCount(events({ ...target, number: 16 })), 0);
+      assert.equal(refused.posts.length, 1, "a refused account is not asked again for an hour");
+      yield* TestClock.adjust("61 minutes");
+      assert.equal(yield* Stream.runCount(events(target)), 0);
+      assert.equal(refused.posts.length, 2);
+
+      const missing = fakeRest(() =>
+        Effect.fail(
+          new GitHubApiNotFoundError({
+            host: "github.com",
+            operation: "subscribePullRequestEvents",
+          }),
+        ),
+      );
+      const missingEvents = yield* eventsOf(missing.rest, httpClient);
+      assert.equal(yield* Stream.runCount(missingEvents(target)), 0);
+      assert.equal(yield* Stream.runCount(missingEvents(target)), 0);
+      assert.equal(missing.posts.length, 1, "a pull request it cannot see is not asked again");
+      assert.equal(yield* Stream.runCount(missingEvents({ ...target, number: 16 })), 0);
+      assert.equal(missing.posts.length, 2, "other pull requests on the host still subscribe");
+      // Repeated 404s with no prior success indicate the account lacks event streams; pause the host.
+      assert.equal(yield* Stream.runCount(missingEvents({ ...target, number: 17 })), 0);
+      assert.equal(yield* Stream.runCount(missingEvents({ ...target, number: 18 })), 0);
+      assert.equal(missing.posts.length, 3, "third consecutive 404 pauses the host for an hour");
+
+      const unsupported = fakeRest(() =>
+        Effect.fail(
+          new GitHubApiResponseError({
+            host: "github.com",
+            operation: "subscribePullRequestEvents",
+            status: 501,
+          }),
+        ),
+      );
+      const unsupportedEvents = yield* eventsOf(unsupported.rest, httpClient);
+      assert.equal(yield* Stream.runCount(unsupportedEvents(target)), 0);
+      assert.equal(yield* Stream.runCount(unsupportedEvents({ ...target, number: 16 })), 0);
+      assert.equal(unsupported.posts.length, 1, "unsupported status pauses the host immediately");
+
+      // Hitting the 422 subscription limit pauses the host until a subscription is deleted.
+      let activeSubscriptions = 0;
+      const limited = fakeRest((count) =>
+        activeSubscriptions >= 1
+          ? Effect.fail(
+              new GitHubApiResponseError({
+                host: "github.com",
+                operation: "subscribePullRequestEvents",
+                status: 422,
+              }),
+            )
+          : Effect.sync(() => {
+              activeSubscriptions += 1;
+              return JSON.stringify({
+                id: count,
+                events_url: `https://api.github.com/event-subscriptions/${count}/events`,
+              });
+            }),
+      );
+      const limitedRest = GitHubRest.GitHubRest.of({
+        ...limited.rest,
+        rest: (input) =>
+          limited.rest.rest(input).pipe(
+            Effect.tap(() =>
+              input.method === "DELETE"
+                ? Effect.sync(() => {
+                    activeSubscriptions = Math.max(0, activeSubscriptions - 1);
+                  })
+                : Effect.void,
+            ),
+          ),
+      });
+      const firstOpened = yield* Deferred.make<void>();
+      const openClient = HttpClient.make((request) =>
+        Deferred.succeed(firstOpened, undefined).pipe(
+          Effect.as(HttpClientResponse.fromWeb(request, new Response(new ReadableStream()))),
+        ),
+      );
+      const limitedEvents = yield* eventsOf(limitedRest, openClient);
+      const first = yield* limitedEvents(target).pipe(Stream.runDrain, Effect.forkChild);
+      yield* Deferred.await(firstOpened);
+      assert.equal(yield* Stream.runCount(limitedEvents({ ...target, number: 16 })), 0);
+      assert.equal(yield* Stream.runCount(limitedEvents({ ...target, number: 17 })), 0);
+      assert.equal(limited.posts.length, 2, "422 pauses subsequent POSTs");
+
+      // Closing the first subscription frees a slot and lifts the 422 pause immediately.
+      yield* Fiber.interrupt(first);
+      assert.deepEqual(limited.deletes, ["event-subscriptions/1"]);
+      assert.deepEqual(
+        yield* limitedEvents({ ...target, number: 16 }).pipe(Stream.take(1), Stream.runCollect),
+        ["opened"],
+      );
+      assert.equal(limited.posts.length, 3);
+    }),
 );

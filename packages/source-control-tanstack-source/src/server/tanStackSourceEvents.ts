@@ -1,3 +1,4 @@
+import type { ProviderChangeRequestEventKind } from "@t3tools/source-control-core/server/PullRequestProvider";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -64,7 +65,7 @@ export const make = Effect.gen(function* () {
   const connection = (
     input: PullRequestEventsInput,
     cursor: { lastEventId: string | undefined },
-  ): Stream.Stream<"changed" | Ending> =>
+  ): Stream.Stream<ProviderChangeRequestEventKind | Ending> =>
     Stream.unwrap(
       Effect.gen(function* () {
         const credential = yield* credentials.get(input.host);
@@ -95,7 +96,8 @@ export const make = Effect.gen(function* () {
         const openedAt = yield* Clock.currentTimeMillis;
         // A stream with nothing to resume from is a catch-up point; one sent `Last-Event-ID`
         // resumes where the last left off, so it misses nothing and needs no refresh of its own.
-        const opening = cursor.lastEventId === undefined ? (["changed"] as const) : [];
+        const opening: ReadonlyArray<ProviderChangeRequestEventKind> =
+          cursor.lastEventId === undefined ? ["opened"] : [];
         const readLine = frameReader(cursor);
         let events = 0;
         return response.stream.pipe(
@@ -103,11 +105,11 @@ export const make = Effect.gen(function* () {
           Stream.decodeText,
           Stream.splitLines,
           Stream.filter(readLine),
-          Stream.map((): "changed" => {
+          Stream.map((): ProviderChangeRequestEventKind => {
             events += 1;
-            return "changed";
+            return "unknown";
           }),
-          Stream.prepend(opening),
+          Stream.prepend<ProviderChangeRequestEventKind | Ending>(opening),
           Stream.concat(
             Stream.fromEffect(
               Clock.currentTimeMillis.pipe(
@@ -138,18 +140,22 @@ export const make = Effect.gen(function* () {
     );
   });
 
-  return (input: PullRequestEventsInput): Stream.Stream<void> => {
+  return (input: PullRequestEventsInput): Stream.Stream<ProviderChangeRequestEventKind> => {
     const host = Hosts.tanStackSourceHost(input.host);
     const repository = Hosts.tanStackSourceRepositoryPath(pullRequestRepository(input.repository));
     if (host === null || repository === null) return Stream.empty;
     const target = { host, repository, number: input.number };
     const cursor = { lastEventId: undefined as string | undefined };
 
-    const follow = (failures: number): Stream.Stream<void> => {
+    const follow = (failures: number): Stream.Stream<ProviderChangeRequestEventKind> => {
       let ending: Ending = { _tag: "stop" };
+      let live = cursor.lastEventId !== undefined;
       return connection(target, cursor).pipe(
         Stream.flatMap((element) => {
-          if (element === "changed") return Stream.succeed(undefined);
+          if (typeof element === "string") {
+            live = true;
+            return Stream.succeed(element);
+          }
           ending = element;
           return Stream.empty;
         }),
@@ -158,9 +164,14 @@ export const make = Effect.gen(function* () {
             if (ending._tag === "stop") return Stream.empty;
             const next = ending.healthy ? 0 : failures + 1;
             if (next > MAX_FAILURES) return Stream.empty;
-            return next === 0
-              ? follow(0)
-              : Stream.fromEffectDrain(backoff(next)).pipe(Stream.concat(follow(next)));
+            if (next === 0) return follow(0);
+            const disconnect = live
+              ? Stream.succeed<ProviderChangeRequestEventKind>("disconnected")
+              : Stream.empty;
+            return disconnect.pipe(
+              Stream.concat(Stream.fromEffectDrain(backoff(next))),
+              Stream.concat(follow(next)),
+            );
           }),
         ),
       );
