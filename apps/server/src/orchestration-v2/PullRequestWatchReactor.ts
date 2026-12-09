@@ -28,9 +28,11 @@ import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FiberMap from "effect/FiberMap";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
@@ -38,6 +40,7 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import {
+  type ProviderChangeRequestEventKind,
   type ProviderChangeRequestWatchFingerprint,
   PullRequestProviderError,
 } from "@t3tools/source-control-core/server/PullRequestProvider";
@@ -169,25 +172,89 @@ const snapshotFingerprint = ({ link }: WatchTarget) => {
       ].join(" ");
 };
 
-function planRead(
-  group: WatchGroup,
-  last: LastRead | undefined,
-  fingerprint: ProviderChangeRequestWatchFingerprint | null,
-  now: number,
-): ReadPlan {
-  if (last === undefined || group.targets.some((target) => !last.watches.has(watchKey(target)))) {
-    return { detail: true, activity: true };
+type ChangeTrigger = "all" | "status" | "remarks";
+
+function triggerOfEvent(
+  kind: Exclude<ProviderChangeRequestEventKind, "disconnected">,
+): ChangeTrigger {
+  switch (kind) {
+    case "checks":
+    case "state":
+    case "head":
+    case "conflict":
+      return "status";
+    case "remarks":
+      return "remarks";
+    case "opened":
+    case "unknown":
+      return "all";
   }
-  // Nothing on the host changes when the no-checks deadline passes, or when a push to another
-  // branch clears a watch's answer, so either alone prompts a read.
-  const checksDue = group.targets.some(
+}
+
+function mergeTrigger(current: ChangeTrigger | null, next: ChangeTrigger): ChangeTrigger {
+  if (current === null) return next;
+  return current === next ? current : "all";
+}
+
+function parseTimestamp(value: string | null | undefined): number {
+  if (value == null) return 0;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+const pullRequestOf = (group: WatchGroup) => threadPullRequestKeyOf(group.targets[0]!.link);
+
+// Nothing on the host changes when the no-checks deadline passes, or when a push to another
+// branch clears a watch's answer, so either alone prompts a read.
+const hasChecksDue = (group: WatchGroup, now: number) =>
+  group.targets.some(
     ({ watch }) =>
       watch.checksPending === undefined ||
       (watch.checksAwaitedSince != null &&
         now - Date.parse(watch.checksAwaitedSince) >= PULL_REQUEST_WATCH_NO_CHECKS_MS),
   );
+
+function shouldSkipSweep(
+  group: WatchGroup,
+  last: LastRead | undefined,
+  now: number,
+  streamLive: boolean,
+): boolean {
+  return (
+    streamLive &&
+    last !== undefined &&
+    !group.targets.some((target) => !last.watches.has(watchKey(target))) &&
+    !hasChecksDue(group, now) &&
+    last.remarksComplete &&
+    last.fingerprint === group.fingerprint &&
+    now - last.at < FINGERPRINT_REREAD_MS
+  );
+}
+
+function planRead(
+  group: WatchGroup,
+  last: LastRead | undefined,
+  fingerprint: ProviderChangeRequestWatchFingerprint | null,
+  now: number,
+  trigger: ChangeTrigger = "all",
+): ReadPlan {
+  if (last === undefined || group.targets.some((target) => !last.watches.has(watchKey(target)))) {
+    return { detail: true, activity: true };
+  }
+  const checksDue = hasChecksDue(group, now);
+  if (trigger === "status") {
+    if (fingerprint === null) {
+      return { detail: true, activity: false };
+    }
+    const detail =
+      checksDue ||
+      last.status !== fingerprint.status ||
+      (last.inFlight && fingerprint.coversDetail !== true);
+    return { detail, activity: false };
+  }
   if (fingerprint === null) {
     const read =
+      trigger === "remarks" ||
       last.inFlight ||
       !last.remarksComplete ||
       last.fingerprint !== group.fingerprint ||
@@ -195,6 +262,7 @@ function planRead(
     return { detail: read || checksDue, activity: read };
   }
   const activity =
+    trigger === "remarks" ||
     last.remarks !== fingerprint.remarks ||
     !last.remarksComplete ||
     now - last.at >= FINGERPRINT_REREAD_MS;
@@ -304,6 +372,8 @@ export const make = Effect.gen(function* () {
   // A pass reads watches and records new ones, so passes must not overlap.
   const passes = Semaphore.makeUnsafe(1);
   const lastReads = new Map<string, LastRead>();
+  /** Pull requests whose live event stream is currently open and healthy, keyed by pull request. */
+  const liveStreams = new Map<string, symbol>();
   /**
    * Each thread's merge and close commands, by item, with the pull requests each names. One counts
    * while it runs and, if it succeeded, until the read at its end is done.
@@ -638,10 +708,11 @@ export const make = Effect.gen(function* () {
   const readGroup = Effect.fn("PullRequestWatchReactor.readGroup")(function* (
     group: WatchGroup,
     fingerprint: ProviderChangeRequestWatchFingerprint | null,
+    trigger: ChangeTrigger,
   ) {
     const now = yield* Clock.currentTimeMillis;
     const last = lastReads.get(group.key);
-    const plan = planRead(group, last, fingerprint, now);
+    const plan = planRead(group, last, fingerprint, now, trigger);
     if (!plan.detail) return;
     if (
       last === undefined ||
@@ -747,7 +818,7 @@ export const make = Effect.gen(function* () {
       remarksComplete: plan.activity ? remarks !== null : (last?.remarksComplete ?? false),
       watches: new Set(group.targets.map(watchKey)),
       status: fingerprint?.status ?? null,
-      remarks: fingerprint?.remarks ?? null,
+      remarks: plan.activity || last === undefined ? (fingerprint?.remarks ?? null) : last.remarks,
     });
     yield* eachTarget(group, (target) => {
       const report = evaluatePullRequestWatch(target.watch, detail, remarks, now);
@@ -782,13 +853,15 @@ export const make = Effect.gen(function* () {
 
   /** Every watch, or with `changed`, only that pull request's after its host reported a change. */
   // The sweep and change reads each name their own span.
-  const pass = Effect.fnUntraced(function* (changed: string | undefined) {
+  const pass = Effect.fnUntraced(function* (
+    changed: { readonly pullRequest: string; readonly trigger: ChangeTrigger } | undefined,
+  ) {
     held = [];
     const threads = yield* projections.getThreadsWithPullRequests();
     const targets = threads.flatMap((thread) =>
       visibleThreadPullRequests(thread.pullRequests ?? []).flatMap((link) =>
         link.watch === undefined ||
-        (changed !== undefined && threadPullRequestKeyOf(link) !== changed)
+        (changed !== undefined && threadPullRequestKeyOf(link) !== changed.pullRequest)
           ? []
           : [{ thread, link, watch: link.watch }],
       ),
@@ -841,11 +914,25 @@ export const make = Effect.gen(function* () {
         ),
       { discard: true },
     );
+    const now = yield* Clock.currentTimeMillis;
+    const groupsToRead =
+      changed === undefined
+        ? groups.filter(
+            (group) =>
+              !shouldSkipSweep(
+                group,
+                lastReads.get(group.key),
+                now,
+                liveStreams.has(pullRequestOf(group)),
+              ),
+          )
+        : groups;
+    const trigger = changed?.trigger ?? "all";
     // Every fingerprint is asked for at once so the host can batch them, and each group reads
     // as soon as its own answer lands rather than waiting on the slowest host.
     const reads = yield* Semaphore.make(GROUP_READS);
     yield* Effect.forEach(
-      groups,
+      groupsToRead,
       (group) =>
         // The host just reported a change, so a cached fingerprint may predate it.
         (changed === undefined
@@ -869,7 +956,7 @@ export const make = Effect.gen(function* () {
             fingerprint === "paused"
               ? endMergedSnapshots(group).pipe(Effect.asVoid)
               : reads.withPermit(
-                  readGroup(group, fingerprint).pipe(
+                  readGroup(group, fingerprint, trigger).pipe(
                     Effect.catchCause(
                       logFailure("pull request watch check failed", { pullRequest: group.key }),
                     ),
@@ -887,10 +974,8 @@ export const make = Effect.gen(function* () {
     Effect.withSpan("PullRequestWatchReactor.sweep"),
   );
 
-  const pullRequestOf = (group: WatchGroup) => threadPullRequestKeyOf(group.targets[0]!.link);
-
-  const readOnChange = (pullRequest: string) =>
-    pass(pullRequest).pipe(
+  const readOnChange = (pullRequest: string, trigger: ChangeTrigger = "all") =>
+    pass({ pullRequest, trigger }).pipe(
       Effect.catchCause(logFailure("pull request watch change read failed", { pullRequest })),
       Effect.withSpan("PullRequestWatchReactor.readOnChange"),
     );
@@ -966,22 +1051,107 @@ export const make = Effect.gen(function* () {
     );
     // One feed per pull request: the host keeps one subscription per pull request and account.
     const feeds = yield* FiberMap.make<string>();
+    const groupStreamPriority = (group: WatchGroup) => {
+      const activeChecks =
+        lastReads.get(group.key)?.inFlight === true ||
+        group.targets.some(
+          ({ watch, link }) =>
+            watch.checksPending === true ||
+            watch.checksAwaitedSince != null ||
+            link.snapshot?.checksState === "pending",
+        );
+      let latestActivityAt = 0;
+      for (const target of group.targets) {
+        latestActivityAt = Math.max(
+          latestActivityAt,
+          parseTimestamp(target.link.snapshot?.updatedAt),
+          lives.get(lifeKey(target))?.pushedAt ?? 0,
+          parseTimestamp(target.watch.remarksThrough),
+          parseTimestamp(target.watch.startedAt),
+        );
+      }
+      return { activeChecks, latestActivityAt };
+    };
+    const runFeed = (pullRequest: string, group: WatchGroup) => {
+      const token = Symbol(pullRequest);
+      return Effect.gen(function* () {
+        let pending: ChangeTrigger | null = null;
+        const signal = yield* Queue.sliding<void, Cause.Done>(1);
+
+        const consumer = yield* Stream.fromQueue(signal).pipe(
+          Stream.runForEach(() => {
+            const trigger = pending;
+            pending = null;
+            return trigger === null ? Effect.void : readOnChange(pullRequest, trigger);
+          }),
+          Effect.forkChild,
+        );
+
+        // Coalesce bursts while a read is in flight without dropping a narrower event category.
+        yield* pullRequests.changes(referenceOf(group)).pipe(
+          Stream.runForEach((kind) =>
+            Effect.suspend(() => {
+              if (kind === "disconnected") {
+                if (liveStreams.get(pullRequest) === token) liveStreams.delete(pullRequest);
+                return Effect.void;
+              }
+              liveStreams.set(pullRequest, token);
+              pending = mergeTrigger(pending, triggerOfEvent(kind));
+              return Queue.offer(signal, undefined).pipe(Effect.asVoid);
+            }),
+          ),
+          Effect.ensuring(Queue.end(signal)),
+        );
+        yield* Fiber.join(consumer);
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (liveStreams.get(pullRequest) === token) liveStreams.delete(pullRequest);
+          }),
+        ),
+      );
+    };
     const follow = Effect.gen(function* () {
-      const wanted = new Map(currentGroups.map((group) => [pullRequestOf(group), group]));
+      const wanted = new Map<
+        string,
+        {
+          readonly group: WatchGroup;
+          readonly activeChecks: boolean;
+          readonly latestActivityAt: number;
+        }
+      >();
+      for (const group of currentGroups) {
+        const pullRequest = pullRequestOf(group);
+        const priority = groupStreamPriority(group);
+        const existing = wanted.get(pullRequest);
+        if (existing === undefined) {
+          wanted.set(pullRequest, { group, ...priority });
+        } else {
+          wanted.set(pullRequest, {
+            group: existing.group,
+            activeChecks: existing.activeChecks || priority.activeChecks,
+            latestActivityAt: Math.max(existing.latestActivityAt, priority.latestActivityAt),
+          });
+        }
+      }
       const stale = Array.from(feeds, ([pullRequest]) => pullRequest).filter(
         (pullRequest) => !wanted.has(pullRequest),
       );
       yield* Effect.forEach(stale, (pullRequest) => FiberMap.remove(feeds, pullRequest), {
         discard: true,
       });
-      for (const [pullRequest, group] of wanted) {
+      // Give limited host subscription slots to active CI and freshest pull requests first.
+      const prioritized = [...wanted.entries()].toSorted(([leftKey, left], [rightKey, right]) => {
+        if (left.activeChecks !== right.activeChecks) return left.activeChecks ? -1 : 1;
+        if (left.latestActivityAt !== right.latestActivityAt) {
+          return right.latestActivityAt - left.latestActivityAt;
+        }
+        return leftKey.localeCompare(rightKey);
+      });
+      for (const [pullRequest, { group }] of prioritized) {
         // An ended feed restarts here, so a host that refused it is asked again each sweep.
         yield* FiberMap.run(feeds, pullRequest, { onlyIfMissing: true })(
-          pullRequests.changes(referenceOf(group)).pipe(
-            // A review sends an event per comment; those landing during a read make one more.
-            Stream.buffer({ capacity: 1, strategy: "sliding" }),
-            Stream.runForEach(() => readOnChange(pullRequest)),
-          ),
+          runFeed(pullRequest, group),
         );
       }
     });
@@ -995,7 +1165,9 @@ export const make = Effect.gen(function* () {
             ? []
             : [threadPullRequestKeyOf(link)],
         );
-        return Effect.forEach(new Set(unread), readOnChange, { discard: true });
+        return Effect.forEach(new Set(unread), (pullRequest) => readOnChange(pullRequest, "all"), {
+          discard: true,
+        });
       }).pipe(Effect.catchCause(logFailure("pull request watch event stream failed", {}))),
     );
     yield* forkParked(
