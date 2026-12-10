@@ -64,19 +64,23 @@ import * as IssueTrackerRegistry from "./IssueTrackerRegistry.ts";
 const DEFAULT_LIST_LIMIT = 50;
 const SCOPE_CONCURRENCY = 4;
 // Every client polls linked issues; one shared read per window keeps them off the tracker's quota.
+// Closed issues rarely change, so hold them longer until a write or explicit refresh invalidates them.
 const DETAIL_CACHE_TTL = Duration.seconds(30);
+const CLOSED_DETAIL_CACHE_TTL = Duration.minutes(10);
 const DETAIL_CACHE_CAPACITY = 512;
+const LINK_METADATA_CACHE_TTL = Duration.minutes(10);
+const LINK_METADATA_CACHE_CAPACITY = 512;
 
 /** Equal by `key` alone, so the cache can run the read it carries on a miss. */
-class DetailRead implements Equal.Equal {
+class CachedRead<A> implements Equal.Equal {
   readonly key: string;
-  readonly lookup: Effect.Effect<TrackerIssueDetail, IssueError>;
-  constructor(key: string, lookup: Effect.Effect<TrackerIssueDetail, IssueError>) {
+  readonly lookup: Effect.Effect<A, IssueError>;
+  constructor(key: string, lookup: Effect.Effect<A, IssueError> = Effect.never) {
     this.key = key;
     this.lookup = lookup;
   }
   [Equal.symbol](that: unknown): boolean {
-    return that instanceof DetailRead && that.key === this.key;
+    return that instanceof CachedRead && that.key === this.key;
   }
   [Hash.symbol](): number {
     return Hash.string(this.key);
@@ -244,13 +248,29 @@ const make = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
   const repositoryIdentities = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
   const bindings = yield* IssueTrackerBindings.IssueTrackerBindingsRepository;
-  const details = yield* Cache.makeWith((read: DetailRead) => read.lookup, {
+  const details = yield* Cache.makeWith((read: CachedRead<TrackerIssueDetail>) => read.lookup, {
     capacity: DETAIL_CACHE_CAPACITY,
-    timeToLive: (exit) => (Exit.isSuccess(exit) ? DETAIL_CACHE_TTL : Duration.zero),
+    timeToLive: (exit) =>
+      Exit.isSuccess(exit)
+        ? exit.value.state.category === "closed"
+          ? CLOSED_DETAIL_CACHE_TTL
+          : DETAIL_CACHE_TTL
+        : Duration.zero,
   });
-  /** After a write, the next read must see it. */
-  const invalidateDetail = (project: ProjectTrackerBinding, key: string) =>
-    Cache.invalidate(details, new DetailRead(detailCacheKey(project, key), Effect.never));
+  const linkMetadataCache = yield* Cache.makeWith(
+    (read: CachedRead<TrackerIssueLink>) => read.lookup,
+    {
+      capacity: LINK_METADATA_CACHE_CAPACITY,
+      timeToLive: (exit) => (Exit.isSuccess(exit) ? LINK_METADATA_CACHE_TTL : Duration.zero),
+    },
+  );
+  /** After a write, the next read must see fresh tracker state. */
+  const invalidateDetail = (project: ProjectTrackerBinding, key: string) => {
+    const cacheKey = detailCacheKey(project, key);
+    return Cache.invalidate(details, new CachedRead(cacheKey)).pipe(
+      Effect.andThen(Cache.invalidate(linkMetadataCache, new CachedRead(cacheKey))),
+    );
+  };
 
   const resolveStandaloneBindings = Effect.fn("IssueService.resolveStandaloneBindings")(function* (
     binding: IssueTrackerProjectBinding | undefined,
@@ -651,39 +671,56 @@ const make = Effect.gen(function* () {
 
   const detail: IssueService["Service"]["detail"] = (input) =>
     requireProject(input).pipe(
-      Effect.tap((project) =>
-        input.refresh === true ? invalidateDetail(project, input.key) : Effect.void,
-      ),
-      Effect.flatMap((project) =>
-        Cache.get(
-          details,
-          new DetailRead(
-            detailCacheKey(project, input.key),
-            project.api
-              .getIssue({
-                cwd: project.project.workspaceRoot,
-                host: project.host,
-                scope: project.scope,
-                key: input.key,
-              })
-              .pipe(Effect.mapError(toIssueError("detail"))),
-          ),
-        ).pipe(Effect.map((issue) => toDetail(project, issue))),
-      ),
+      Effect.flatMap((project) => {
+        const cacheKey = detailCacheKey(project, input.key);
+        const read = new CachedRead(
+          cacheKey,
+          project.api
+            .getIssue({
+              cwd: project.project.workspaceRoot,
+              host: project.host,
+              scope: project.scope,
+              key: input.key,
+            })
+            .pipe(
+              Effect.mapError(toIssueError("detail")),
+              Effect.tap(({ title, url, displayKey }) =>
+                Cache.set(linkMetadataCache, new CachedRead(cacheKey), { title, url, displayKey }),
+              ),
+            ),
+        );
+        return (
+          input.refresh === true ? Cache.refresh(details, read) : Cache.get(details, read)
+        ).pipe(Effect.map((issue) => toDetail(project, issue)));
+      }),
     );
 
   const linkMetadata: IssueService["Service"]["linkMetadata"] = (input) =>
     requireProject(input).pipe(
       Effect.flatMap((project) => {
-        const read = project.api.getIssueLink ?? project.api.getIssue;
-        return read({
-          cwd: project.project.workspaceRoot,
-          host: project.host,
-          scope: project.scope,
-          key: input.key,
-        }).pipe(
-          Effect.map(({ title, url, displayKey }) => ({ title, url, displayKey })),
-          Effect.mapError(toIssueError("detail")),
+        const cacheKey = detailCacheKey(project, input.key);
+        return Cache.getOption(details, new CachedRead(cacheKey)).pipe(
+          Effect.flatMap(
+            Option.match({
+              onSome: ({ title, url, displayKey }) => Effect.succeed({ title, url, displayKey }),
+              onNone: () =>
+                Cache.get(
+                  linkMetadataCache,
+                  new CachedRead(
+                    cacheKey,
+                    (project.api.getIssueLink ?? project.api.getIssue)({
+                      cwd: project.project.workspaceRoot,
+                      host: project.host,
+                      scope: project.scope,
+                      key: input.key,
+                    }).pipe(
+                      Effect.map(({ title, url, displayKey }) => ({ title, url, displayKey })),
+                      Effect.mapError(toIssueError("detail")),
+                    ),
+                  ),
+                ),
+            }),
+          ),
         );
       }),
     );
