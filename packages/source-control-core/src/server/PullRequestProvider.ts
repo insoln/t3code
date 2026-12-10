@@ -405,6 +405,11 @@ export interface PullRequestProviderApi {
   /** Concurrent summary reads share requests, so callers may keep many in flight. */
   readonly batchesReads?: boolean;
   /**
+   * Provider enforces `SourceControlRateLimit` itself per resource and credential,
+   * so host-wide backoff in `PullRequestService` must not pause unrelated resources.
+   */
+  readonly managesRateLimit?: boolean;
+  /**
    * Absent means every host detected as this kind is read. A host it refuses is listed as one that
    * cannot be browsed here, and nothing is sent for it.
    */

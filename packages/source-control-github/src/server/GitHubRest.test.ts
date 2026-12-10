@@ -10,7 +10,9 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
@@ -42,7 +44,9 @@ const appSignedOut = Layer.mock(GitHubAppSignIn.GitHubAppSignIn)({
 
 const NOW = Date.parse("2026-10-05T12:00:00.000Z");
 
-function harness(respond: (request: HttpClientRequest.HttpClientRequest) => Response) {
+function harness(
+  respond: (request: HttpClientRequest.HttpClientRequest) => Response | Effect.Effect<Response>,
+) {
   const requests: Array<HttpClientRequest.HttpClientRequest> = [];
   let tokens = ["first", "second"];
   let invalidations = 0;
@@ -73,7 +77,10 @@ function harness(respond: (request: HttpClientRequest.HttpClientRequest) => Resp
     HttpClient.HttpClient,
     HttpClient.make((request) => {
       requests.push(request);
-      return Effect.succeed(HttpClientResponse.fromWeb(request, respond(request)));
+      const answer = respond(request);
+      return (Effect.isEffect(answer) ? answer : Effect.succeed(answer)).pipe(
+        Effect.map((response) => HttpClientResponse.fromWeb(request, response)),
+      );
     }),
   );
   const layer = GitHubRest.layer.pipe(
@@ -557,6 +564,288 @@ describe("GitHubRest", () => {
       expect(requests).toHaveLength(0);
     }).pipe(Effect.provide(layer));
   });
+
+  it.effect(
+    "ignores hourly x-ratelimit-reset on secondary rate limits and obeys Retry-After when present",
+    () => {
+      const hourlyReset = Math.floor(NOW / 1000) + 3_600;
+      const answers = [
+        json(
+          { message: "You have exceeded a secondary rate limit." },
+          {
+            status: 403,
+            headers: {
+              "x-ratelimit-resource": "core",
+              "x-ratelimit-limit": "5000",
+              "x-ratelimit-remaining": "2909",
+              "x-ratelimit-reset": String(hourlyReset),
+            },
+          },
+        ),
+        new Response(null, {
+          status: 403,
+          headers: {
+            "retry-after": "90",
+            "x-ratelimit-resource": "core",
+            "x-ratelimit-limit": "5000",
+            "x-ratelimit-remaining": "2908",
+            "x-ratelimit-reset": String(hourlyReset),
+          },
+        }),
+      ];
+      const { layer, requests } = harness(() => answers.shift()!);
+      return Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const api = yield* GitHubRest.GitHubRest;
+        const read = { host: "github.com", operation: "checks", path: "repos/acme/web/pulls/7" };
+
+        const first = yield* Effect.flip(api.rest(read));
+        expect(first).toMatchObject({ _tag: "GitHubApiRateLimitError", resource: "core" });
+        expect("retryAt" in first ? first.retryAt : undefined).toBeUndefined();
+
+        expect(yield* Effect.flip(api.rest(read))).toMatchObject({
+          _tag: "SourceControlRateLimitPausedError",
+          resource: "core",
+          retryAt: NOW + 30_000,
+        });
+
+        // A 403 with Retry-After alone (e.g. proxy) is classified as rate-limited and obeys Retry-After.
+        yield* TestClock.adjust("30 seconds");
+        expect(yield* Effect.flip(api.rest(read))).toMatchObject({
+          _tag: "GitHubApiRateLimitError",
+          resource: "core",
+          retryAt: NOW + 30_000 + 90_000,
+        });
+        expect(requests).toHaveLength(2);
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect("isolates REST search pauses from core ETag requests", () => {
+    const reset = Math.floor(NOW / 1000) + 600;
+    const { layer, requests } = harness((request) =>
+      request.url.includes("/search/")
+        ? json(
+            { message: "API rate limit exceeded" },
+            {
+              status: 403,
+              headers: {
+                "x-ratelimit-resource": "search",
+                "x-ratelimit-limit": "30",
+                "x-ratelimit-remaining": "0",
+                "x-ratelimit-reset": String(reset),
+              },
+            },
+          )
+        : new Response(null, { status: 304 }),
+    );
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const api = yield* GitHubRest.GitHubRest;
+      const search = { host: "github.com", operation: "search", path: "search/issues?q=is:pr" };
+      expect(yield* Effect.flip(api.rest(search))).toMatchObject({
+        _tag: "GitHubApiRateLimitError",
+        resource: "search",
+        retryAt: reset * 1000,
+      });
+      expect(yield* Effect.flip(api.rest(search))).toMatchObject({
+        _tag: "SourceControlRateLimitPausedError",
+        resource: "search",
+      });
+
+      const core = yield* api.rest({
+        host: "github.com",
+        operation: "checks",
+        path: "repos/acme/web/commits/abc/check-runs",
+        ifNoneMatch: '"etag-1"',
+      });
+      expect(core.status).toBe(304);
+      expect(requests).toHaveLength(2);
+    }).pipe(Effect.provide(layer));
+  });
+
+  const makeGatedResponses = Effect.fnUntraced(function* (count: number) {
+    const started = yield* Effect.all(Array.from({ length: count }, () => Deferred.make<void>()));
+    const gates = yield* Effect.all(Array.from({ length: count }, () => Deferred.make<void>()));
+    let countStarted = 0;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const respond = () => {
+      const index = countStarted++;
+      return Effect.gen(function* () {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        yield* Deferred.succeed(started[index]!, undefined);
+        yield* Deferred.await(gates[index]!);
+        inFlight -= 1;
+        return json({ index });
+      });
+    };
+    const release = (...indices: ReadonlyArray<number>) =>
+      Effect.forEach(indices, (index) => Deferred.succeed(gates[index]!, undefined), {
+        discard: true,
+      });
+    return {
+      started,
+      respond,
+      release,
+      countStarted: () => countStarted,
+      inFlight: () => inFlight,
+      maxInFlight: () => maxInFlight,
+    };
+  });
+
+  it.effect(
+    "throttles and paces background reads after a secondary rate limit, handles waiter interruption, and recovers smoothly",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const gated = yield* makeGatedResponses(7);
+        const staleInFlightStarted = yield* Deferred.make<void>();
+        const staleInFlightRelease = yield* Deferred.make<void>();
+        const { layer } = harness((request) => {
+          if (request.url.endsWith("/stale")) {
+            return Effect.gen(function* () {
+              yield* Deferred.succeed(staleInFlightStarted, undefined);
+              yield* Deferred.await(staleInFlightRelease);
+              return json({ ok: true });
+            });
+          }
+          if (request.url.endsWith("/secondary")) {
+            return json(
+              { message: "You have exceeded a secondary rate limit." },
+              {
+                status: 403,
+                headers: {
+                  "x-ratelimit-resource": "core",
+                  "x-ratelimit-limit": "5000",
+                  "x-ratelimit-remaining": "4000",
+                  "x-ratelimit-reset": String(Math.floor(NOW / 1000) + 3_600),
+                },
+              },
+            );
+          }
+          if (request.url.endsWith("/interactive")) return json({ ok: true });
+          return gated.respond();
+        });
+
+        yield* Effect.gen(function* () {
+          const api = yield* GitHubRest.GitHubRest;
+          const bgRead = (path: string) => api.rest({ host: "github.com", operation: "bg", path });
+
+          // A stale in-flight Ok from the same burst must not undo throttling after a secondary limit.
+          const stale = yield* Effect.forkChild(bgRead("stale"));
+          yield* Deferred.await(staleInFlightStarted);
+          yield* Effect.flip(bgRead("secondary"));
+          yield* Deferred.succeed(staleInFlightRelease, undefined);
+          yield* Fiber.join(stale);
+
+          yield* TestClock.adjust("30 seconds");
+
+          const batch1 = yield* Effect.all([
+            Effect.forkChild(bgRead("repos/acme/web/pulls/1")),
+            Effect.forkChild(bgRead("repos/acme/web/pulls/2")),
+            Effect.forkChild(bgRead("repos/acme/web/pulls/3")),
+            Effect.forkChild(bgRead("repos/acme/web/pulls/4")),
+          ]);
+          const cancelledWaiter = yield* Effect.forkChild(bgRead("repos/acme/web/pulls/cancelled"));
+
+          yield* Deferred.await(gated.started[0]!);
+          expect(gated.countStarted()).toBe(1);
+
+          yield* TestClock.adjust("250 millis");
+          yield* Deferred.await(gated.started[1]!);
+          yield* TestClock.adjust("1 second");
+          expect(gated.countStarted()).toBe(2);
+          expect(gated.maxInFlight()).toBe(2);
+
+          // Interrupting a queued waiter must not deadlock remaining queued reads.
+          yield* Fiber.interrupt(cancelledWaiter);
+
+          // Interactive calls bypass background concurrency caps and pacing delays.
+          const interactive = yield* api
+            .rest({ host: "github.com", operation: "merge", path: "interactive" })
+            .pipe(Effect.provideService(SourceControlRateLimit.Interactive, true));
+          expect(interactive.status).toBe(200);
+
+          yield* gated.release(0);
+          yield* TestClock.adjust("250 millis");
+          yield* Deferred.await(gated.started[2]!);
+          yield* gated.release(1);
+          yield* TestClock.adjust("250 millis");
+          yield* Deferred.await(gated.started[3]!);
+          yield* gated.release(2, 3);
+          yield* Effect.all(batch1.map((fiber) => Fiber.join(fiber)));
+          expect(gated.maxInFlight()).toBe(2);
+
+          // After 4+ consecutive post-throttle successes, background concurrency steps up from 2 to 3.
+          const batch2 = yield* Effect.all([
+            Effect.forkChild(bgRead("repos/acme/web/pulls/5")),
+            Effect.forkChild(bgRead("repos/acme/web/pulls/6")),
+            Effect.forkChild(bgRead("repos/acme/web/pulls/7")),
+          ]);
+          for (const index of [4, 5, 6]) {
+            yield* TestClock.adjust("250 millis");
+            yield* Deferred.await(gated.started[index]!);
+          }
+          expect(gated.inFlight()).toBe(3);
+
+          yield* gated.release(4, 5, 6);
+          yield* Effect.all(batch2.map((fiber) => Fiber.join(fiber)));
+          expect(gated.maxInFlight()).toBe(3);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect("soft-throttles background reads when remaining quota drops below 25%", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const gated = yield* makeGatedResponses(4);
+      const { layer } = harness((request) =>
+        request.url.endsWith("/seed")
+          ? json(
+              { ok: true },
+              {
+                headers: {
+                  "x-ratelimit-resource": "core",
+                  "x-ratelimit-limit": "5000",
+                  "x-ratelimit-remaining": "1000",
+                  "x-ratelimit-reset": String(Math.floor(NOW / 1000) + 3_600),
+                },
+              },
+            )
+          : gated.respond(),
+      );
+
+      yield* Effect.gen(function* () {
+        const api = yield* GitHubRest.GitHubRest;
+        const bgRead = (path: string) => api.rest({ host: "github.com", operation: "bg", path });
+        yield* bgRead("seed");
+
+        const fibers = yield* Effect.all([
+          Effect.forkChild(bgRead("repos/acme/web/pulls/1")),
+          Effect.forkChild(bgRead("repos/acme/web/pulls/2")),
+          Effect.forkChild(bgRead("repos/acme/web/pulls/3")),
+          Effect.forkChild(bgRead("repos/acme/web/pulls/4")),
+        ]);
+
+        yield* Deferred.await(gated.started[0]!);
+        yield* TestClock.adjust("200 millis");
+        yield* Deferred.await(gated.started[1]!);
+        yield* TestClock.adjust("200 millis");
+        yield* Deferred.await(gated.started[2]!);
+        yield* TestClock.adjust("1 second");
+        expect(gated.countStarted()).toBe(3);
+        expect(gated.maxInFlight()).toBe(3);
+
+        yield* gated.release(0);
+        yield* Deferred.await(gated.started[3]!);
+        yield* gated.release(1, 2, 3);
+        yield* Effect.all(fibers.map((fiber) => Fiber.join(fiber)));
+        expect(gated.maxInFlight()).toBe(3);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
 });
 
 describe("GitHubCredentials", () => {
