@@ -2,6 +2,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as TestClock from "effect/testing/TestClock";
 import {
   IssueTrackerAccountId,
   IssueTrackerKind,
@@ -345,6 +346,9 @@ describe("IssueService", () => {
   it.effect("shares one tracker read of an issue until a write or an explicit refresh", () =>
     Effect.gen(function* () {
       let reads = 0;
+      let linkReads = 0;
+      let closedIssueCategory: "open" | "closed" = "closed";
+      let title77 = "Link 77";
       const service = yield* makeService({
         projects: [
           project({ id: "web", repository: "acme/web" }),
@@ -352,33 +356,98 @@ describe("IssueService", () => {
         ],
         trackers: [
           fakeTracker({
-            getIssue: (input) => Effect.sync(() => (reads++, issue(input.key))),
+            getIssue: (input) =>
+              Effect.sync(() => {
+                reads++;
+                const category = input.key === "99" ? closedIssueCategory : "open";
+                return {
+                  ...issue(input.key),
+                  title: input.key === "77" ? title77 : `Issue ${input.key}`,
+                  state: { category, name: category === "closed" ? "Closed" : "Open" },
+                };
+              }),
+            getIssueLink: (input) =>
+              Effect.sync(() => {
+                linkReads++;
+                return {
+                  displayKey: `#${input.key}`,
+                  title: input.key === "77" ? title77 : `Link ${input.key}`,
+                  url: `https://github.com/acme/web/issues/${input.key}`,
+                };
+              }),
           }),
         ],
       });
       const ref = { projectId: "web" as ProjectId, tracker: GITHUB, scope: "acme/web", key: "42" };
-      // Every client and project polling one issue costs the tracker one read.
-      yield* Effect.all(
+      // Every client and project polling one issue (including linkMetadata) costs one read.
+      const [, , , linkDuringDetail] = yield* Effect.all(
         [
           service.detail(ref),
           service.detail(ref),
           service.detail({ ...ref, projectId: "worktree" as ProjectId }),
+          service.linkMetadata(ref),
         ],
         { concurrency: "unbounded" },
       );
       expect((yield* service.detail(ref)).projectId).toBe("web");
+      expect(linkDuringDetail).toEqual({
+        displayKey: "#42",
+        title: "Issue 42",
+        url: "https://github.com/acme/web/issues/42",
+      });
       expect(reads).toBe(1);
+      expect(linkReads).toBe(0);
+
+      // Cold linkMetadata is cached until invalidated by a write, and stays synced with fresh details.
+      const linkOnlyRef = { ...ref, key: "77" };
+      expect((yield* service.linkMetadata(linkOnlyRef)).title).toBe("Link 77");
+      expect((yield* service.linkMetadata(linkOnlyRef)).title).toBe("Link 77");
+      expect(linkReads).toBe(1);
+      title77 = "Renamed remotely";
+      expect((yield* service.detail(linkOnlyRef)).title).toBe("Renamed remotely");
+      yield* TestClock.adjust("31 seconds");
+      // After details expires, linkMetadata keeps the newer title rather than reverting to stale cache.
+      expect((yield* service.linkMetadata(linkOnlyRef)).title).toBe("Renamed remotely");
+      expect(linkReads).toBe(1);
+      title77 = "Renamed locally";
+      yield* service.update({ ...linkOnlyRef, title: title77 });
+      expect((yield* service.linkMetadata(linkOnlyRef)).title).toBe("Renamed locally");
+      expect(linkReads).toBe(2);
+
       yield* service.detail({ ...ref, key: "43" });
-      expect(reads).toBe(2);
+      expect(reads).toBe(3);
 
       yield* service.comment({ ...ref, body: "Repro attached." });
       yield* service.detail(ref);
-      expect(reads).toBe(3);
+      expect(reads).toBe(4);
 
       // An explicit refresh sees what changed on the tracker itself.
       yield* service.detail({ ...ref, refresh: true });
       yield* service.detail(ref);
-      expect(reads).toBe(4);
+      expect(reads).toBe(5);
+
+      // Closed issues stay cached past the 30s open window until 10m, a write, or refresh.
+      const closedRef = { ...ref, key: "99" };
+      expect((yield* service.detail(closedRef)).state.category).toBe("closed");
+      expect(reads).toBe(6);
+      yield* TestClock.adjust("31 seconds");
+      yield* service.detail(ref);
+      expect(reads).toBe(7);
+      yield* service.detail(closedRef);
+      expect(reads).toBe(7);
+
+      yield* TestClock.adjust("10 minutes");
+      yield* service.detail(closedRef);
+      expect(reads).toBe(8);
+
+      // Reopening invalidates the closed cache and drops TTL back to the 30s open window.
+      closedIssueCategory = "open";
+      yield* service.setState({ ...closedRef, state: "Open" });
+      expect((yield* service.detail(closedRef)).state.category).toBe("open");
+      expect(reads).toBe(9);
+      yield* TestClock.adjust("31 seconds");
+      yield* service.detail(closedRef);
+      expect(reads).toBe(10);
     }),
   );
 
