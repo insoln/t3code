@@ -1,5 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as GitHubQuota from "./GitHubQuota.ts";
 import { CredentialScope } from "@t3tools/source-control-core/server/SourceControlRateLimit";
@@ -19,6 +20,7 @@ describe("GitHubQuota", () => {
       yield* quota.observe("github.com", headers(499));
       const refused = yield* Effect.flip(quota.admit("github.com", "graphql"));
       assert.strictEqual(refused.retryAt, RESET);
+      assert.strictEqual(refused.resource, "graphql");
       yield* quota.admit("github.com", "core");
       yield* quota.admit("ghe.example", "graphql");
       yield* quota.admit("github.com", "graphql").pipe(Effect.provideService(CredentialScope, "b"));
@@ -40,6 +42,25 @@ describe("GitHubQuota", () => {
       yield* Effect.flip(quota.admit("github.com", "graphql"));
       yield* quota.observe("github.com", headers(4000, "graphql", RESET + 3_600_000));
       yield* quota.admit("github.com", "graphql");
+    }).pipe(Effect.provide(GitHubQuota.layer)),
+  );
+
+  it.effect("reports remainingRatio per resource and account until the window resets", () =>
+    Effect.gen(function* () {
+      const quota = yield* GitHubQuota.GitHubQuota;
+      assert.isUndefined(yield* quota.remainingRatio("github.com", "graphql"));
+
+      yield* quota.observe("github.com", headers(1000, "graphql"));
+      assert.strictEqual(yield* quota.remainingRatio("github.com", "graphql"), 0.2);
+      assert.isUndefined(yield* quota.remainingRatio("github.com", "core"));
+      assert.isUndefined(
+        yield* quota
+          .remainingRatio("github.com", "graphql")
+          .pipe(Effect.provideService(CredentialScope, "other")),
+      );
+
+      yield* TestClock.setTime(RESET);
+      assert.isUndefined(yield* quota.remainingRatio("github.com", "graphql"));
     }).pipe(Effect.provide(GitHubQuota.layer)),
   );
 });

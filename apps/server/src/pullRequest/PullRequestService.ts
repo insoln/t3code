@@ -583,14 +583,17 @@ function withRateLimitBackoff(
         ),
       ),
     );
-  const wrap =
-    <Args extends ReadonlyArray<unknown>, A>(
-      operation: string,
-      call: (...args: Args) => Effect.Effect<A, PullRequestProviderError>,
-      alwaysInteractive = false,
-    ) =>
-    (...args: Args) =>
-      protect(operation, call(...args), alwaysInteractive);
+  const wrap = <Args extends ReadonlyArray<unknown>, A>(
+    operation: string,
+    call: (...args: Args) => Effect.Effect<A, PullRequestProviderError>,
+    alwaysInteractive = false,
+  ) =>
+    api.managesRateLimit === true
+      ? alwaysInteractive
+        ? (...args: Args) =>
+            call(...args).pipe(Effect.provideService(SourceControlRateLimit.Interactive, true))
+        : call
+      : (...args: Args) => protect(operation, call(...args), alwaysInteractive);
   const interactive = <Args extends ReadonlyArray<unknown>, A>(
     operation: string,
     call: (...args: Args) => Effect.Effect<A, PullRequestProviderError>,
@@ -611,6 +614,7 @@ function withRateLimitBackoff(
       ? {}
       : { readsPublicHostWithoutCheckout: api.readsPublicHostWithoutCheckout }),
     ...(api.batchesReads === undefined ? {} : { batchesReads: api.batchesReads }),
+    ...(api.managesRateLimit === undefined ? {} : { managesRateLimit: api.managesRateLimit }),
     getViewer:
       options?.viewerAllowsPause === true
         ? interactive("getViewer", api.getViewer)
@@ -1500,10 +1504,11 @@ export const make = Effect.gen(function* () {
   const viewersByHost = new Map<string, { readonly at: number; readonly result: ResolvedViewer }>();
   const viewerFlights = yield* Cache.makeWith(
     (key: string): Effect.Effect<ResolvedViewer> => {
-      const [host, kind, roots] = JSON.parse(key) as [
+      const [host, kind, roots, allowPaused] = JSON.parse(key) as [
         string,
         SourceControlProviderKind,
         ReadonlyArray<string>,
+        boolean,
       ];
       return registry.get(kind).pipe(
         Effect.flatMap((registered) => {
@@ -1511,7 +1516,7 @@ export const make = Effect.gen(function* () {
             return Effect.die(new Error(`Missing pull request provider: ${kind}`));
           }
           const api = withRateLimitBackoff(registered, host, rateLimits, {
-            viewerAllowsPause: true,
+            viewerAllowsPause: allowPaused,
           });
           return Effect.firstSuccessOf(roots.map((cwd) => api.getViewer({ cwd, host }))).pipe(
             Effect.map((viewer) => ({
@@ -1561,8 +1566,16 @@ export const make = Effect.gen(function* () {
           // Include deduplicated checkouts too; one unreadable worktree must not mark the whole host signed out.
           const roots =
             viewerRoots.get(host) ?? forHost.map(({ project }) => project.workspaceRoot);
-          const key = JSON.stringify([host, api.kind, [...new Set(roots)].sort()]);
-          if (options?.allowPaused === true) return Cache.get(viewerFlights, key);
+          const allowPaused = options?.allowPaused === true;
+          const key = JSON.stringify([
+            host,
+            api.kind,
+            [...new Set(roots)].sort(),
+            api.managesRateLimit === true ? allowPaused : true,
+          ]);
+          if (allowPaused || api.managesRateLimit === true) {
+            return Cache.get(viewerFlights, key);
+          }
           // Check pauses outside the shared lookup so background reads cannot spawn repeated failing CLIs and extend the pause.
           return rateLimits.check({ provider: api.kind, host }).pipe(
             Effect.flatMap(() => Cache.get(viewerFlights, key)),

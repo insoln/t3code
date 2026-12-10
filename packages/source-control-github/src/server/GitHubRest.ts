@@ -45,6 +45,8 @@ export interface GitHubRestInput {
   readonly timeout?: Duration.Input;
   /** Overrides `SourceControlRateLimit.Interactive` for this one request. */
   readonly allowReserve?: boolean;
+  /** Overrides the GitHub quota bucket; defaults to `search` for `/search/*` and `core` otherwise. */
+  readonly resource?: string;
 }
 
 export class GitHubRest extends Context.Service<
@@ -113,6 +115,12 @@ function classify(input: {
   return { _tag: "Failed", messages: restErrorMessages(body), ...meta };
 }
 
+function restResourceForPath(path: string): string {
+  const pathname = (path.split(/[?#]/, 1)[0] ?? "").replace(/^\/+/, "").toLowerCase();
+  if (pathname === "search/code") return "code_search";
+  return pathname === "search" || pathname.startsWith("search/") ? "search" : "core";
+}
+
 /** @public */
 export const make = Effect.gen(function* () {
   const httpClient = yield* HttpClient.HttpClient;
@@ -122,6 +130,7 @@ export const make = Effect.gen(function* () {
   const send = Effect.fn("GitHubRest.send")(function* (input: {
     readonly host: string;
     readonly operation: string;
+    readonly resource: string;
     readonly request: HttpClientRequest.HttpClientRequest;
     readonly maxResponseBytes: number;
     readonly timeout?: Duration.Input | undefined;
@@ -140,8 +149,7 @@ export const make = Effect.gen(function* () {
       {
         host,
         operation: input.operation,
-        // All current paths spend `core`; search would need a different resource.
-        resource: "core",
+        resource: input.resource,
         allowReserve: input.allowReserve,
         timeout: input.timeout,
       },
@@ -208,6 +216,7 @@ export const make = Effect.gen(function* () {
         send({
           host: input.host,
           operation: input.operation,
+          resource: input.resource ?? restResourceForPath(input.path),
           request,
           maxResponseBytes: input.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES,
           timeout: input.timeout,

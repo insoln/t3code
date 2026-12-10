@@ -653,6 +653,7 @@ describe("getChangeRequestActivity", () => {
       error: new SourceControlRateLimit.SourceControlRateLimitPausedError({
         provider: SourceControlProviderKind.make("github"),
         host: "github.com",
+        resource: "graphql",
         retryAt,
       }),
     },
@@ -662,6 +663,15 @@ describe("getChangeRequestActivity", () => {
       Effect.map((failure) => expect(failure).toMatchObject({ reason: "rate-limited", retryAt })),
       Effect.provide(failingThreadRead(error)),
     ),
+  );
+
+  it.effect(
+    "declares self-managed rate limiting so PullRequestService preserves resource isolation",
+    () =>
+      Effect.gen(function* () {
+        const provider = yield* make;
+        expect(provider.managesRateLimit).toBe(true);
+      }).pipe(Effect.provide(Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({}))),
   );
 
   it.effect(
