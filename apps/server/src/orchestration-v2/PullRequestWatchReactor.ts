@@ -26,6 +26,7 @@ import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -33,6 +34,7 @@ import * as FiberMap from "effect/FiberMap";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import * as Random from "effect/Random";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
@@ -59,6 +61,15 @@ import {
 
 /** Checks take minutes; faster sweeps waste the account's shared host quota. */
 const SWEEP_MINUTES = 2;
+const SWEEP_MS = SWEEP_MINUTES * 60_000;
+const QUIET_POLL_INTERVALS_MS = [SWEEP_MS, SWEEP_MS, 4 * 60_000, 6 * 60_000, 10 * 60_000] as const;
+/** Stagger the first periodic sweep after startup to avoid restart bursts. */
+const STARTUP_JITTER_MIN_MS = 2_000;
+const STARTUP_JITTER_MAX_MS = 15_000;
+/** Matches GitHub's GraphQL alias batch size so waves don't trickle out unbatched. */
+const GROUP_BATCH_CONCURRENCY = 25;
+/** Spread cold-start hydration of already-settled quiet watches across sweeps. */
+const COLD_START_QUIET_BUDGET = 8;
 const READ_FAILURE_LIMIT = 8;
 /** Group reads in flight at once, inside the host's own request limit. */
 const GROUP_READS = 4;
@@ -99,6 +110,8 @@ interface WatchGroup {
 
 interface LastRead {
   readonly at: number;
+  readonly polledAt: number;
+  readonly quietPolls: number;
   readonly fingerprint: string;
   readonly inFlight: boolean;
   readonly remarksComplete: boolean;
@@ -204,6 +217,32 @@ function parseTimestamp(value: string | null | undefined): number {
 
 const pullRequestOf = (group: WatchGroup) => threadPullRequestKeyOf(group.targets[0]!.link);
 
+const hasNewWatch = (group: WatchGroup, last: LastRead) =>
+  group.targets.some((target) => !last.watches.has(watchKey(target)));
+
+const hasActiveWatchState = (group: WatchGroup) =>
+  group.targets.some(
+    ({ link, watch }) =>
+      link.snapshot?.state === "merged" ||
+      link.snapshot?.state === "closed" ||
+      watch.awaitingBaseline !== undefined ||
+      watch.checksPending !== false ||
+      watch.checksAwaitedSince != null ||
+      (watch.owedChecks?.length ?? 0) > 0,
+  );
+
+const isGroupActive = (group: WatchGroup, last: LastRead) =>
+  hasNewWatch(group, last) ||
+  hasActiveWatchState(group) ||
+  last.inFlight ||
+  !last.remarksComplete ||
+  last.fingerprint !== group.fingerprint;
+
+const nextQuietPolls = (last: LastRead | undefined, reset: boolean) =>
+  reset || last === undefined
+    ? 0
+    : Math.min(last.quietPolls + 1, QUIET_POLL_INTERVALS_MS.length - 1);
+
 // Nothing on the host changes when the no-checks deadline passes, or when a push to another
 // branch clears a watch's answer, so either alone prompts a read.
 const hasChecksDue = (group: WatchGroup, now: number) =>
@@ -223,12 +262,61 @@ function shouldSkipSweep(
   return (
     streamLive &&
     last !== undefined &&
-    !group.targets.some((target) => !last.watches.has(watchKey(target))) &&
+    !hasNewWatch(group, last) &&
     !hasChecksDue(group, now) &&
     last.remarksComplete &&
     last.fingerprint === group.fingerprint &&
     now - last.at < FINGERPRINT_REREAD_MS
   );
+}
+
+function selectDueGroups(
+  groups: ReadonlyArray<WatchGroup>,
+  lastReads: ReadonlyMap<string, LastRead>,
+  readFailures: ReadonlyMap<string, number>,
+  coldStartOrder: Map<string, number>,
+  nextColdStartSeq: () => number,
+  now: number,
+  coldStartQuietBudget: number | undefined,
+  liveStreams: ReadonlyMap<string, symbol>,
+): ReadonlyArray<WatchGroup> {
+  const due: Array<WatchGroup> = [];
+  const coldStartQuiet: Array<WatchGroup> = [];
+  for (const group of groups) {
+    const last = lastReads.get(group.key);
+    if (last === undefined) {
+      if (
+        coldStartQuietBudget !== undefined &&
+        !readFailures.has(group.key) &&
+        !hasActiveWatchState(group)
+      ) {
+        coldStartQuiet.push(group);
+      } else {
+        due.push(group);
+      }
+      continue;
+    }
+    if (
+      isGroupActive(group, last) ||
+      (liveStreams.has(pullRequestOf(group)) && now - last.at >= FINGERPRINT_REREAD_MS)
+    ) {
+      due.push(group);
+      continue;
+    }
+    const intervalMs = QUIET_POLL_INTERVALS_MS[last.quietPolls]!;
+    if (intervalMs <= SWEEP_MS || now - last.polledAt >= intervalMs) due.push(group);
+  }
+  if (coldStartQuietBudget !== undefined && coldStartQuiet.length > 0) {
+    // Least-recently-attempted first so a failing or rate-limited host cannot starve others.
+    coldStartQuiet.sort(
+      (left, right) => (coldStartOrder.get(left.key) ?? 0) - (coldStartOrder.get(right.key) ?? 0),
+    );
+    for (const group of coldStartQuiet.slice(0, coldStartQuietBudget)) {
+      coldStartOrder.set(group.key, nextColdStartSeq());
+      due.push(group);
+    }
+  }
+  return due;
 }
 
 function planRead(
@@ -238,7 +326,7 @@ function planRead(
   now: number,
   trigger: ChangeTrigger = "all",
 ): ReadPlan {
-  if (last === undefined || group.targets.some((target) => !last.watches.has(watchKey(target)))) {
+  if (last === undefined || hasNewWatch(group, last)) {
     return { detail: true, activity: true };
   }
   const checksDue = hasChecksDue(group, now);
@@ -306,7 +394,9 @@ function watchesEqual(left: ThreadPullRequestWatch, right: ThreadPullRequestWatc
 export class PullRequestWatchReactor extends Context.Service<
   PullRequestWatchReactor,
   {
-    readonly start: () => Effect.Effect<void, never, Scope.Scope>;
+    readonly start: (options?: {
+      readonly startupJitterMs?: number;
+    }) => Effect.Effect<void, never, Scope.Scope>;
     readonly sweep: Effect.Effect<void>;
   }
 >()("t3/orchestration-v2/PullRequestWatchReactor") {}
@@ -374,6 +464,8 @@ export const make = Effect.gen(function* () {
   const lastReads = new Map<string, LastRead>();
   /** Pull requests whose live event stream is currently open and healthy, keyed by pull request. */
   const liveStreams = new Map<string, symbol>();
+  const coldStartOrder = new Map<string, number>();
+  let coldStartSeq = 0;
   /**
    * Each thread's merge and close commands, by item, with the pull requests each names. One counts
    * while it runs and, if it succeeded, until the read at its end is done.
@@ -713,10 +805,20 @@ export const make = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     const last = lastReads.get(group.key);
     const plan = planRead(group, last, fingerprint, now, trigger);
-    if (!plan.detail) return;
+    const streamLive = liveStreams.has(pullRequestOf(group));
+    if (!plan.detail) {
+      if (last !== undefined) {
+        lastReads.set(group.key, {
+          ...last,
+          polledAt: now,
+          quietPolls: nextQuietPolls(last, streamLive || isGroupActive(group, last)),
+        });
+      }
+      return;
+    }
     if (
       last === undefined ||
-      group.targets.some((target) => !last.watches.has(watchKey(target))) ||
+      hasNewWatch(group, last) ||
       (fingerprint !== null && last.remarks !== fingerprint.remarks)
     ) {
       // A new watch or changed host remarks needs a fresh view of every tail.
@@ -806,23 +908,14 @@ export const make = Effect.gen(function* () {
           fingerprint === null ? QUIET_REREAD_MS : FINGERPRINT_REREAD_MS,
         )
       : null;
-    lastReads.set(group.key, {
-      at:
-        plan.activity || last === undefined
-          ? (threadTails.get(group.key)?.fetchedAt ?? now)
-          : last.at,
-      fingerprint: group.fingerprint,
-      inFlight:
-        detail.mergeability === "unknown" ||
-        detail.checks.some((check) => check.status === "pending"),
-      remarksComplete: plan.activity ? remarks !== null : (last?.remarksComplete ?? false),
-      watches: new Set(group.targets.map(watchKey)),
-      status: fingerprint?.status ?? null,
-      remarks: plan.activity || last === undefined ? (fingerprint?.remarks ?? null) : last.remarks,
-    });
-    yield* eachTarget(group, (target) => {
+    const inFlight =
+      detail.mergeability === "unknown" ||
+      detail.checks.some((check) => check.status === "pending");
+    let targetChanged = false;
+    const landed = yield* eachTarget(group, (target) => {
       const report = evaluatePullRequestWatch(target.watch, detail, remarks, now);
       if (report.changes.length > 0) {
+        targetChanged = true;
         const wake = {
           ...pullRequestWatchMessage({
             number: target.link.number,
@@ -847,7 +940,31 @@ export const make = Effect.gen(function* () {
             : { groupKey: group.key, target, next: report.next, wake },
         );
       }
-      return watchesEqual(report.next, target.watch) ? Effect.void : record(target, report.next);
+      if (watchesEqual(report.next, target.watch)) return Effect.void;
+      targetChanged = true;
+      return record(target, report.next);
+    });
+    if (!landed) return;
+    const observedChange =
+      last === undefined ||
+      inFlight ||
+      targetChanged ||
+      last.fingerprint !== group.fingerprint ||
+      (fingerprint !== null &&
+        (last.status !== fingerprint.status || last.remarks !== fingerprint.remarks));
+    lastReads.set(group.key, {
+      at:
+        plan.activity || last === undefined
+          ? (threadTails.get(group.key)?.fetchedAt ?? now)
+          : last.at,
+      polledAt: now,
+      quietPolls: nextQuietPolls(last, streamLive || observedChange),
+      fingerprint: group.fingerprint,
+      inFlight,
+      remarksComplete: plan.activity ? remarks !== null : (last?.remarksComplete ?? false),
+      watches: new Set(group.targets.map(watchKey)),
+      status: fingerprint?.status ?? null,
+      remarks: plan.activity || last === undefined ? (fingerprint?.remarks ?? null) : last.remarks,
     });
   });
 
@@ -855,6 +972,7 @@ export const make = Effect.gen(function* () {
   // The sweep and change reads each name their own span.
   const pass = Effect.fnUntraced(function* (
     changed: { readonly pullRequest: string; readonly trigger: ChangeTrigger } | undefined,
+    coldStartQuietBudget?: number,
   ) {
     held = [];
     const threads = yield* projections.getThreadsWithPullRequests();
@@ -896,7 +1014,7 @@ export const make = Effect.gen(function* () {
     }));
     if (changed === undefined) {
       currentGroups = groups;
-      for (const cache of [readFailures, lastReads, threadTails]) {
+      for (const cache of [readFailures, lastReads, threadTails, coldStartOrder]) {
         for (const key of cache.keys()) if (!byPullRequest.has(key)) cache.delete(key);
       }
     }
@@ -914,65 +1032,81 @@ export const make = Effect.gen(function* () {
         ),
       { discard: true },
     );
+    // Run due groups in alias-batch-sized waves so >25 due groups stay aliased together
+    // instead of trickling into 1-alias requests as slow detail reads finish.
     const now = yield* Clock.currentTimeMillis;
-    const groupsToRead =
+    const trigger = changed?.trigger ?? "all";
+    const dueGroups =
       changed === undefined
-        ? groups.filter(
-            (group) =>
-              !shouldSkipSweep(
-                group,
-                lastReads.get(group.key),
-                now,
-                liveStreams.has(pullRequestOf(group)),
-              ),
+        ? selectDueGroups(
+            groups.filter(
+              (group) =>
+                !shouldSkipSweep(
+                  group,
+                  lastReads.get(group.key),
+                  now,
+                  liveStreams.has(pullRequestOf(group)),
+                ),
+            ),
+            lastReads,
+            readFailures,
+            coldStartOrder,
+            () => ++coldStartSeq,
+            now,
+            coldStartQuietBudget,
+            liveStreams,
           )
         : groups;
-    const trigger = changed?.trigger ?? "all";
-    // Every fingerprint is asked for at once so the host can batch them, and each group reads
-    // as soon as its own answer lands rather than waiting on the slowest host.
     const reads = yield* Semaphore.make(GROUP_READS);
-    yield* Effect.forEach(
-      groupsToRead,
-      (group) =>
-        // The host just reported a change, so a cached fingerprint may predate it.
-        (changed === undefined
-          ? Effect.void
-          : pullRequests.invalidate({ reference: referenceOf(group) })
-        ).pipe(
-          Effect.andThen(fingerprintOf(group)),
-          Effect.tap((fingerprint) => {
-            const last = lastReads.get(group.key);
-            // Open pull request views refresh only when the host state moved.
-            return changed !== undefined &&
-              fingerprint !== null &&
-              fingerprint !== "paused" &&
-              (last === undefined ||
-                last.status !== fingerprint.status ||
-                last.remarks !== fingerprint.remarks)
-              ? pullRequests.invalidate({ reference: referenceOf(group) }, { notifyReaders: true })
-              : Effect.void;
-          }),
-          Effect.flatMap((fingerprint) =>
-            fingerprint === "paused"
-              ? endMergedSnapshots(group).pipe(Effect.asVoid)
-              : reads.withPermit(
-                  readGroup(group, fingerprint, trigger).pipe(
-                    Effect.catchCause(
-                      logFailure("pull request watch check failed", { pullRequest: group.key }),
+    for (let offset = 0; offset < dueGroups.length; offset += GROUP_BATCH_CONCURRENCY) {
+      yield* Effect.forEach(
+        dueGroups.slice(offset, offset + GROUP_BATCH_CONCURRENCY),
+        (group) =>
+          // The host just reported a change, so a cached fingerprint may predate it.
+          (changed === undefined
+            ? Effect.void
+            : pullRequests.invalidate({ reference: referenceOf(group) })
+          ).pipe(
+            Effect.andThen(fingerprintOf(group)),
+            Effect.tap((fingerprint) => {
+              const last = lastReads.get(group.key);
+              // Open pull request views refresh only when the host state moved.
+              return changed !== undefined &&
+                fingerprint !== null &&
+                fingerprint !== "paused" &&
+                (last === undefined ||
+                  last.status !== fingerprint.status ||
+                  last.remarks !== fingerprint.remarks)
+                ? pullRequests.invalidate(
+                    { reference: referenceOf(group) },
+                    { notifyReaders: true },
+                  )
+                : Effect.void;
+            }),
+            Effect.flatMap((fingerprint) =>
+              fingerprint === "paused"
+                ? endMergedSnapshots(group).pipe(Effect.asVoid)
+                : reads.withPermit(
+                    readGroup(group, fingerprint, trigger).pipe(
+                      Effect.catchCause(
+                        logFailure("pull request watch check failed", { pullRequest: group.key }),
+                      ),
                     ),
                   ),
-                ),
+            ),
           ),
-        ),
-      { concurrency: "unbounded", discard: true },
-    );
+        { concurrency: "unbounded", discard: true },
+      );
+    }
     yield* sendHeld;
   }, passes.withPermit);
 
-  const sweep = pass(undefined).pipe(
-    Effect.catchCause(logFailure("pull request watch sweep failed", {})),
-    Effect.withSpan("PullRequestWatchReactor.sweep"),
-  );
+  const runSweep = (coldStartQuietBudget?: number) =>
+    pass(undefined, coldStartQuietBudget).pipe(
+      Effect.catchCause(logFailure("pull request watch sweep failed", {})),
+      Effect.withSpan("PullRequestWatchReactor.sweep"),
+    );
+  const sweep = runSweep();
 
   const readOnChange = (pullRequest: string, trigger: ChangeTrigger = "all") =>
     pass({ pullRequest, trigger }).pipe(
@@ -1003,7 +1137,8 @@ export const make = Effect.gen(function* () {
 
   const start: PullRequestWatchReactor["Service"]["start"] = Effect.fn(
     "PullRequestWatchReactor.start",
-  )(function* () {
+  )(function* (options) {
+    const startupJitterMs = Math.max(0, options?.startupJitterMs ?? STARTUP_JITTER_MAX_MS);
     // Reading a thread's watches as its agent's merge or close ends lets them end at once.
     const agentReads = yield* FiberMap.make<string>();
     const finished = new Set<string>();
@@ -1112,6 +1247,8 @@ export const make = Effect.gen(function* () {
       );
     };
     const follow = Effect.gen(function* () {
+      // Subscribe feeds only for hydrated or active watches so SSE on-connect events
+      // do not burst-hydrate quiet watches deferred by the cold-start budget.
       const wanted = new Map<
         string,
         {
@@ -1121,6 +1258,7 @@ export const make = Effect.gen(function* () {
         }
       >();
       for (const group of currentGroups) {
+        if (!lastReads.has(group.key) && !hasActiveWatchState(group)) continue;
         const pullRequest = pullRequestOf(group);
         const priority = groupStreamPriority(group);
         const existing = wanted.get(pullRequest);
@@ -1170,12 +1308,19 @@ export const make = Effect.gen(function* () {
         });
       }).pipe(Effect.catchCause(logFailure("pull request watch event stream failed", {}))),
     );
+    const periodicSweep = runSweep(COLD_START_QUIET_BUDGET).pipe(
+      Effect.andThen(follow),
+      Effect.repeat(Schedule.spaced(`${SWEEP_MINUTES} minutes`)),
+      Effect.asVoid,
+    );
+    const minJitterMs = startupJitterMs >= STARTUP_JITTER_MIN_MS ? STARTUP_JITTER_MIN_MS : 0;
     yield* forkParked(
-      sweep.pipe(
-        Effect.andThen(follow),
-        Effect.repeat(Schedule.spaced(`${SWEEP_MINUTES} minutes`)),
-        Effect.asVoid,
-      ),
+      startupJitterMs > 0
+        ? Random.nextIntBetween(minJitterMs, startupJitterMs).pipe(
+            Effect.flatMap((delayMs) => Effect.sleep(Duration.millis(delayMs))),
+            Effect.andThen(periodicSweep),
+          )
+        : periodicSweep,
     );
   });
 
