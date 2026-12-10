@@ -93,10 +93,10 @@ query PullRequestStackMembership($owner: String!, $name: String!, $number: Int!)
   }
 }
 
-# What a pull request watch needs to notice. Comments come most recently updated first, since an
-# edit moves `updatedAt`, so an edit to an old comment on a long pull request is still in the page.
-# Reviews have no such order: an edit to a review older than the last hundred waits for the
-# watch's periodic full read, as do edits to comments inside review threads.
+# What a pull request watch needs to notice. Comments come most recently updated first, so a single
+# node captures edits to any comment on a long pull request. Reviews have no such order, so the
+# latest review node plus PR `updatedAt` cover normal edits, while the watch's periodic full read
+# remains the backstop for anything GitHub updates without advancing `updatedAt`.
 query PullRequestWatchFingerprint(
   $owner: String!
   $name: String!
@@ -108,15 +108,20 @@ query PullRequestWatchFingerprint(
       state
       mergeable
       headRefOid
-      comments(first: 100, orderBy: { field: UPDATED_AT, direction: DESC }) {
+      updatedAt
+      comments(first: 1, orderBy: { field: UPDATED_AT, direction: DESC }) {
         totalCount
         nodes {
+          id
+          updatedAt
           lastEditedAt
         }
       }
-      reviews(last: 100) {
+      reviews(last: 1) {
         totalCount
         nodes {
+          id
+          updatedAt
           lastEditedAt
         }
       }

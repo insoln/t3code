@@ -319,6 +319,10 @@ export declare namespace PullRequestStackMembership {
 
 /** Represents a comment on an Issue. */
 export const IssueComment = Schema.Struct({
+  /** The Node ID of the IssueComment object */
+  id: Shared.ID,
+  /** Identifies the date and time when the object was last updated. */
+  updatedAt: Shared.DateTime,
   /** The moment the editor made the last edit */
   lastEditedAt: Schema.NullOr(Shared.DateTime)
 })
@@ -335,6 +339,10 @@ export interface IssueCommentConnection extends Schema.Struct.Type<typeof IssueC
 
 /** A review object for a given pull request. */
 export const ReviewsNodesPullRequestReview = Schema.Struct({
+  /** The Node ID of the PullRequestReview object */
+  id: Shared.ID,
+  /** Identifies the date and time when the object was last updated. */
+  updatedAt: Shared.DateTime,
   /** The moment the editor made the last edit */
   lastEditedAt: Schema.NullOr(Shared.DateTime)
 })
@@ -426,6 +434,8 @@ export const PullRequestWatchFingerprintRepositoryPullRequestPullRequest = Schem
   mergeable: GraphQL.enumLiterals(Shared.MergeableState.literals),
   /** Identifies the oid of the head ref associated with the pull request, even if the ref has been deleted. */
   headRefOid: Shared.GitObjectID,
+  /** Identifies the date and time when the object was last updated. */
+  updatedAt: Shared.DateTime,
   /** A list of comments associated with the pull request. */
   comments: IssueCommentConnection,
   /** A list of reviews associated with the pull request. */
@@ -456,7 +466,7 @@ export const PullRequestWatchFingerprint = GraphQL.query("PullRequestWatchFinger
       { name: "mergeQueue", body: "Boolean!" }
     ],
     selections: [
-      { name: "repository", body: ["(owner:$", "owner", " name:$", "name", "){pullRequest(number:$", "number", "){state mergeable headRefOid comments(first:100 orderBy:{field:UPDATED_AT direction:DESC}){totalCount nodes{lastEditedAt}}reviews(last:100){totalCount nodes{lastEditedAt}}reviewThreads{totalCount}mergeQueueRemovals:timelineItems(itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT])@include(if:$", "mergeQueue", "){filteredCount}commits(last:1){nodes{commit{statusCheckRollup{contexts{checkRunCountsByState{state count}statusContextCountsByState{state count}}}}}}}}"] }
+      { name: "repository", body: ["(owner:$", "owner", " name:$", "name", "){pullRequest(number:$", "number", "){state mergeable headRefOid updatedAt comments(first:1 orderBy:{field:UPDATED_AT direction:DESC}){totalCount nodes{id updatedAt lastEditedAt}}reviews(last:1){totalCount nodes{id updatedAt lastEditedAt}}reviewThreads{totalCount}mergeQueueRemovals:timelineItems(itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT])@include(if:$", "mergeQueue", "){filteredCount}commits(last:1){nodes{commit{statusCheckRollup{contexts{checkRunCountsByState{state count}statusContextCountsByState{state count}}}}}}}}"] }
     ],
     fragments: []
   },

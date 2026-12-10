@@ -6,7 +6,10 @@ import * as WorkflowAgentThreads from "../workflows/WorkflowAgentThreads.ts";
 import { WorkflowAgents } from "../workflows/WorkflowAgents.ts";
 import { WorkflowForge, unavailable as unavailableForge } from "../workflows/WorkflowForge.ts";
 import * as ThreadIssueService from "./ThreadIssueService.ts";
-import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
+import {
+  type ProviderChangeRequestEventKind,
+  PullRequestProviderError,
+} from "@t3tools/source-control-core/server/PullRequestProvider";
 import { PullRequestUnavailableError, SourceControlProviderKind } from "@t3tools/contracts";
 import { limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
 import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
@@ -5161,7 +5164,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           }));
         const reactor = yield* PullRequestWatchReactor.make.pipe(Effect.provide(host));
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-        yield* reactor.start();
+        yield* reactor.start({ startupJitterMs: 0 });
         // The first sweep has read both as open, and has not recorded that yet.
         yield* Queue.take(detailReads);
         yield* Queue.take(detailReads);
@@ -5964,41 +5967,50 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           { name: "lint", status: "pending", description: null, url: null, required: true },
         ];
         let fingerprints = 0;
-        const events = yield* Queue.unbounded<void>();
+        let activityReads = 0;
+        const events = yield* Queue.unbounded<ProviderChangeRequestEventKind>();
         const following = yield* Deferred.make<void>();
         const detailReads = yield* Queue.unbounded<void>();
         const host = Layer.mergeAll(
           NodeServices.layer,
           NodeCrypto.layer,
           Layer.mock(PullRequestService.PullRequestService)({
-            detail: () =>
-              Queue.offer(detailReads, undefined).pipe(
+            detail: (input) =>
+              (input.projectId === projectId
+                ? Queue.offer(detailReads, undefined)
+                : Effect.void
+              ).pipe(
                 Effect.as({
                   ...watchedPullRequestDetail({
                     projectId,
-                    number: 15,
+                    number: input.number,
                     at: "2026-10-02T12:00:00.000Z",
                   }),
                   headSha: "aaaaaaaaaa",
                   checks,
                 }),
               ),
-            activity: () =>
-              Effect.succeed({
-                comments: [],
-                commentCount: 0,
-                commentsTruncated: false,
-                reviewThreads: [],
-                commits: [],
+            activity: (input) =>
+              Effect.sync(() => {
+                if (input.projectId === projectId) activityReads += 1;
+                return {
+                  comments: [],
+                  commentCount: 0,
+                  commentsTruncated: false,
+                  reviewThreads: [],
+                  commits: [],
+                };
               }),
             // A fresh fingerprint every time, so every pass reads the detail.
             watchFingerprint: () =>
               Effect.sync(() => ({ status: String(++fingerprints), remarks: "" })),
             invalidate: () => Effect.void,
-            changes: () =>
-              Stream.fromEffectDrain(Deferred.succeed(following, undefined)).pipe(
-                Stream.concat(Stream.fromQueue(events)),
-              ),
+            changes: (input) =>
+              input.projectId === projectId
+                ? Stream.fromEffectDrain(Deferred.succeed(following, undefined)).pipe(
+                    Stream.concat(Stream.fromQueue(events)),
+                  )
+                : Stream.never,
           }),
         );
         const wakes = Effect.map(
@@ -6010,26 +6022,35 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         );
         const reactor = yield* PullRequestWatchReactor.make.pipe(Effect.provide(host));
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-        yield* reactor.start();
+        yield* reactor.start({ startupJitterMs: 0 });
         // The feed starts after the first sweep has read the pull request.
         yield* Deferred.await(following);
         yield* Queue.take(detailReads);
+        assert.equal(activityReads, 1);
 
         checks = [
           { name: "lint", status: "failure", description: null, url: null, required: true },
         ];
-        yield* Queue.offer(events, undefined);
+        yield* Queue.offer(events, "checks");
         // The clock never moves, so no sweep can be the one that reads the failure.
         yield* Queue.take(detailReads);
         // Nothing new: this read must compare against the watch the last one recorded.
-        yield* Queue.offer(events, undefined);
+        yield* Queue.offer(events, "checks");
         yield* Queue.take(detailReads);
         // A sweep waits for the change read in flight.
         yield* reactor.sweep;
         yield* worker.drain();
+        // Status-only check events must not trigger heavy comment/review-thread activity reads.
+        assert.equal(activityReads, 1);
         const woken = yield* wakes;
         assert.lengthOf(woken, 1);
         assert.include(woken[0]!.notification?.summary ?? "", "failed");
+
+        // A remarks event still triggers an activity read even when fingerprint.remarks is unchanged.
+        yield* Queue.offer(events, "remarks");
+        yield* Queue.take(detailReads);
+        yield* reactor.sweep;
+        assert.equal(activityReads, 2);
 
         yield* orchestrator.dispatch({
           type: "thread.pull-request.watch",
@@ -6038,6 +6059,301 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           ...key,
           watching: false,
         });
+        yield* worker.drain();
+      }),
+  );
+
+  it.effect(
+    "suppresses 2-minute sweeps while a pull request event stream is healthy and resumes on disconnect",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const threadId = ThreadId.make("runtime-pull-request-watch-stream-suppress");
+        const projectId = ProjectId.make("pr-watch-stream-suppress-project");
+        yield* seedProject({
+          projectId,
+          title: "Watch stream suppress",
+          workspaceRoot: "/workspace/watch-stream-suppress",
+          defaultModelSelection: null,
+          createdAt: "2026-10-01T00:00:00.000Z",
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("pr-watch-stream-suppress-create"),
+          threadId,
+          projectId,
+          title: "Watch stream suppress",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        const key = { host: "github.com", repository: "pingdotgg/t3code", number: 25 };
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make("pr-watch-stream-suppress-start"),
+          threadId,
+          ...key,
+          watching: true,
+          link: { url: "https://github.com/pingdotgg/t3code/pull/25", source: "agent" },
+        });
+
+        let fingerprintReads = 0;
+        let activityReads = 0;
+        const events = yield* Queue.unbounded<ProviderChangeRequestEventKind>();
+        const following = yield* Deferred.make<void>();
+        const fingerprintDone = yield* Queue.unbounded<void>();
+        const host = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(PullRequestService.PullRequestService)({
+            detail: (input) =>
+              Effect.succeed({
+                ...watchedPullRequestDetail({
+                  projectId,
+                  number: input.number,
+                  at: "2026-10-02T12:00:00.000Z",
+                }),
+                headSha: "cccccccccc",
+                checks: [
+                  { name: "lint", status: "success", description: null, url: null, required: true },
+                ],
+              }),
+            activity: (input) =>
+              Effect.sync(() => {
+                if (input.projectId === projectId) activityReads += 1;
+                return {
+                  comments: [],
+                  commentCount: 0,
+                  commentsTruncated: false,
+                  reviewThreads: [],
+                  commits: [],
+                };
+              }),
+            watchFingerprint: (input) =>
+              Effect.sync(() => {
+                if (input.projectId === projectId) fingerprintReads += 1;
+                return { status: "steady", remarks: "r1" };
+              }).pipe(
+                Effect.tap(() =>
+                  input.projectId === projectId
+                    ? Queue.offer(fingerprintDone, undefined)
+                    : Effect.void,
+                ),
+              ),
+            invalidate: () => Effect.void,
+            changes: (input) =>
+              input.projectId === projectId
+                ? Stream.fromEffectDrain(Deferred.succeed(following, undefined)).pipe(
+                    Stream.concat(Stream.fromQueue(events)),
+                  )
+                : Stream.never,
+          }),
+        );
+
+        const reactor = yield* PullRequestWatchReactor.make.pipe(Effect.provide(host));
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        yield* reactor.start({ startupJitterMs: 0 });
+        yield* Deferred.await(following);
+        // Baseline sweep ran once.
+        yield* Queue.take(fingerprintDone);
+        yield* worker.drain();
+        assert.equal(fingerprintReads, 1);
+        assert.equal(activityReads, 1);
+
+        // Stream opens: one catch-up fingerprint read, marks stream live.
+        yield* Queue.offer(events, "opened");
+        yield* Queue.take(fingerprintDone);
+        yield* reactor.sweep;
+        assert.equal(fingerprintReads, 2);
+
+        // Multiple 2-minute scheduled sweeps inside the 30-minute safety window issue zero polls.
+        yield* TestClock.adjust("2 minutes");
+        yield* reactor.sweep;
+        yield* TestClock.adjust("10 minutes");
+        yield* reactor.sweep;
+        assert.equal(fingerprintReads, 2);
+        assert.equal(activityReads, 1);
+
+        // At the 30-minute safety boundary, the scheduled reconciliation sweep runs.
+        yield* TestClock.adjust("18 minutes");
+        yield* Queue.take(fingerprintDone);
+        assert.equal(fingerprintReads, 3);
+        assert.equal(activityReads, 2);
+
+        // Dropping the stream restores immediate 2-minute sweeps without waiting 30 minutes.
+        yield* Queue.offer(events, "disconnected");
+        yield* TestClock.adjust("2 minutes");
+        yield* Queue.take(fingerprintDone);
+        assert.equal(fingerprintReads, 4);
+
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make("pr-watch-stream-suppress-end"),
+          threadId,
+          ...key,
+          watching: false,
+        });
+        yield* worker.drain();
+      }),
+  );
+
+  it.effect(
+    "prioritizes active-CI and recently updated pull requests when starting event streams",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const threadId = ThreadId.make("runtime-pull-request-watch-stream-priority");
+        const projectId = ProjectId.make("pr-watch-stream-priority-project");
+        yield* seedProject({
+          projectId,
+          title: "Watch stream priority",
+          workspaceRoot: "/workspace/watch-stream-priority",
+          defaultModelSelection: null,
+          createdAt: "2026-10-01T00:00:00.000Z",
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("pr-watch-stream-priority-create"),
+          threadId,
+          projectId,
+          title: "Watch stream priority",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+
+        const prs = [
+          {
+            number: 101,
+            updatedAt: "2026-10-02T10:00:00.000Z",
+            checksState: "passing" as const,
+            checkStatus: "success" as const,
+          },
+          {
+            number: 102,
+            updatedAt: "2026-10-02T11:00:00.000Z",
+            checksState: "passing" as const,
+            checkStatus: "success" as const,
+          },
+          {
+            number: 103,
+            updatedAt: "2026-10-02T09:00:00.000Z",
+            checksState: "pending" as const,
+            checkStatus: "pending" as const,
+          },
+        ] as const;
+
+        for (const pr of prs) {
+          const key = { host: "github.com", repository: "pingdotgg/t3code", number: pr.number };
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request.link",
+            commandId: CommandId.make(`pr-watch-priority-link-${pr.number}`),
+            threadId,
+            ...key,
+            url: `https://github.com/pingdotgg/t3code/pull/${pr.number}`,
+            source: "agent",
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request-link.sync",
+            commandId: CommandId.make(`pr-watch-priority-sync-${pr.number}`),
+            threadId,
+            ...key,
+            snapshot: {
+              state: "open",
+              title: `PR #${pr.number}`,
+              headBranch: `feat-${pr.number}`,
+              baseBranch: "main",
+              isDraft: false,
+              updatedAt: pr.updatedAt,
+              syncedAt: "2026-10-02T12:00:00.000Z",
+              checksState: pr.checksState,
+            },
+            stack: null,
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request.watch",
+            commandId: CommandId.make(`pr-watch-priority-watch-${pr.number}`),
+            threadId,
+            ...key,
+            watching: true,
+          });
+        }
+
+        const subscribedOrder = yield* Queue.unbounded<number>();
+        const host = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(PullRequestService.PullRequestService)({
+            detail: (input) => {
+              const pr = prs.find((item) => item.number === input.number);
+              return Effect.succeed({
+                ...watchedPullRequestDetail({
+                  projectId,
+                  number: input.number,
+                  at: pr?.updatedAt ?? "2026-10-02T12:00:00.000Z",
+                }),
+                headSha: `sha-${input.number}`,
+                checks: [
+                  {
+                    name: "ci",
+                    status: pr?.checkStatus ?? "success",
+                    description: null,
+                    url: null,
+                    required: true,
+                  },
+                ],
+              });
+            },
+            activity: () =>
+              Effect.succeed({
+                comments: [],
+                commentCount: 0,
+                commentsTruncated: false,
+                reviewThreads: [],
+                commits: [],
+              }),
+            watchFingerprint: () => Effect.succeed({ status: "s1", remarks: "r1" }),
+            invalidate: () => Effect.void,
+            changes: (input) =>
+              input.projectId === projectId
+                ? Stream.fromEffectDrain(Queue.offer(subscribedOrder, input.number)).pipe(
+                    Stream.concat(Stream.never),
+                  )
+                : Stream.never,
+          }),
+        );
+
+        const reactor = yield* PullRequestWatchReactor.make.pipe(Effect.provide(host));
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        yield* reactor.start({ startupJitterMs: 0 });
+        const order = [
+          yield* Queue.take(subscribedOrder),
+          yield* Queue.take(subscribedOrder),
+          yield* Queue.take(subscribedOrder),
+        ];
+        // Active CI claims slots first, then fresher updatedAt before older quiet PRs.
+        assert.deepEqual(order, [103, 102, 101]);
+
+        for (const pr of prs) {
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request.watch",
+            commandId: CommandId.make(`pr-watch-priority-end-${pr.number}`),
+            threadId,
+            host: "github.com",
+            repository: "pingdotgg/t3code",
+            number: pr.number,
+            watching: false,
+          });
+        }
+        yield* worker.drain();
       }),
   );
 
@@ -6130,7 +6446,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         );
         const reactor = yield* PullRequestWatchReactor.make.pipe(Effect.provide(host));
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-        yield* reactor.start();
+        yield* reactor.start({ startupJitterMs: 0 });
         // The first sweep listed watches before this one existed, so it cannot be the read below.
         yield* Queue.take(watchListings);
 
@@ -6276,6 +6592,220 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           watching: false,
         });
         yield* worker.drain();
+      }),
+  );
+
+  const setupWatchSweepTest = Effect.fnUntraced(function* (input: {
+    readonly id: string;
+    readonly numbers: ReadonlyArray<number>;
+    readonly activeNumber: number;
+    readonly watchFingerprint: PullRequestService.PullRequestService["Service"]["watchFingerprint"];
+    readonly changes?: PullRequestService.PullRequestService["Service"]["changes"];
+    readonly detail?: PullRequestService.PullRequestService["Service"]["detail"];
+  }) {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+    const projectId = ProjectId.make(`pr-watch-${input.id}-project`);
+    const threadId = ThreadId.make(`runtime-pull-request-watch-${input.id}`);
+    yield* seedProject({
+      projectId,
+      title: `Watch ${input.id}`,
+      workspaceRoot: `/workspace/watch-${input.id}`,
+      defaultModelSelection: null,
+      createdAt: "2026-10-01T00:00:00.000Z",
+    });
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      createdBy: "user",
+      creationSource: "web",
+      commandId: CommandId.make(`pr-watch-${input.id}-create`),
+      threadId,
+      projectId,
+      title: `Watch ${input.id}`,
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+    });
+    const setWatching = (watching: boolean) =>
+      Effect.forEach(
+        input.numbers,
+        (number) =>
+          orchestrator.dispatch({
+            type: "thread.pull-request.watch",
+            commandId: CommandId.make(`pr-watch-${input.id}-${watching ? "on" : "off"}-${number}`),
+            threadId,
+            host: "github.com",
+            repository: "pingdotgg/t3code",
+            number,
+            watching,
+            ...(watching
+              ? {
+                  link: {
+                    url: `https://github.com/pingdotgg/t3code/pull/${number}`,
+                    source: "agent" as const,
+                  },
+                }
+              : {}),
+          }),
+        { discard: true },
+      );
+    yield* setWatching(true);
+    yield* Effect.addFinalizer(() =>
+      setWatching(false).pipe(Effect.andThen(worker.drain()), Effect.ignore),
+    );
+    const host = Layer.mergeAll(
+      NodeServices.layer,
+      NodeCrypto.layer,
+      Layer.mock(PullRequestService.PullRequestService)({
+        watchFingerprint: input.watchFingerprint,
+        invalidate: () => Effect.void,
+        changes: input.changes ?? (() => Stream.never),
+        detail:
+          input.detail ??
+          ((ref) =>
+            Effect.succeed({
+              ...watchedPullRequestDetail({
+                projectId,
+                number: ref.number,
+                at: "2026-10-02T12:00:00.000Z",
+              }),
+              headSha: `head-${ref.number}`,
+              checks: [
+                {
+                  name: "test",
+                  status:
+                    ref.number === input.activeNumber ? ("pending" as const) : ("success" as const),
+                  description: null,
+                  url: null,
+                  required: true,
+                },
+              ],
+            })),
+        activity: () =>
+          Effect.succeed({
+            comments: [],
+            commentCount: 0,
+            commentsTruncated: false,
+            reviewThreads: [],
+            commits: [],
+          }),
+      }),
+      Layer.mock(ProjectionStore.ProjectionStoreV2)({
+        getThreadsWithPullRequests: (id) =>
+          projections
+            .getThreadsWithPullRequests(id)
+            .pipe(Effect.map((threads) => threads.filter((t) => t.projectId === projectId))),
+      }),
+    );
+    return {
+      orchestrator,
+      worker,
+      threadId,
+      makeReactor: () => PullRequestWatchReactor.make.pipe(Effect.provide(host)),
+    };
+  });
+
+  it.effect(
+    "backs off quiet watched pull requests while keeping active checks on the base sweep cadence",
+    () =>
+      Effect.gen(function* () {
+        let quietRemarks = "r0";
+        let currentMinute = 0;
+        const polled: Record<number, Array<number>> = { 101: [], 102: [] };
+        const { worker, makeReactor } = yield* setupWatchSweepTest({
+          id: "adaptive",
+          numbers: [101, 102],
+          activeNumber: 101,
+          watchFingerprint: (ref) =>
+            Effect.sync(() => {
+              polled[ref.number]?.push(currentMinute);
+              return ref.number === 101
+                ? { status: "running", remarks: "r0" }
+                : { status: "green", remarks: quietRemarks };
+            }),
+        });
+        const reactor = yield* makeReactor();
+        for (let minute = 0; minute <= 26; minute += 2) {
+          if (minute > 0) yield* TestClock.adjust("2 minutes");
+          if (minute === 24) quietRemarks = "r1";
+          currentMinute = minute;
+          yield* reactor.sweep;
+          yield* worker.drain();
+        }
+        assert.deepEqual(polled, {
+          101: [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26],
+          102: [0, 2, 4, 8, 14, 24, 26],
+        });
+      }),
+  );
+
+  it.effect(
+    "staggers the first periodic sweep with startup jitter and spreads cold-start quiet hydration",
+    () =>
+      Effect.gen(function* () {
+        const quietNumbers = [201, 202, 203, 204, 205, 206, 207, 208, 209, 210];
+        const activeNumber = 211;
+        const allNumbers = [...quietNumbers, activeNumber];
+        const polled = yield* Queue.unbounded<number>();
+        const feedsStarted = yield* Queue.unbounded<number>();
+        const takeN = <A>(queue: Queue.Dequeue<A>, count: number) =>
+          Effect.forEach(Array.from({ length: count }), () => Queue.take(queue));
+
+        const { orchestrator, worker, threadId, makeReactor } = yield* setupWatchSweepTest({
+          id: "cold-start",
+          numbers: allNumbers,
+          activeNumber,
+          watchFingerprint: (ref) =>
+            Queue.offer(polled, ref.number).pipe(Effect.as({ status: "steady", remarks: "r0" })),
+          changes: (ref) =>
+            Stream.fromEffectDrain(Queue.offer(feedsStarted, ref.number)).pipe(
+              Stream.concat(Stream.never),
+            ),
+        });
+        // Mark the 10 quiet PRs as already baselined and settled before restart.
+        const shell = yield* orchestrator.getThreadShell(threadId);
+        for (const number of quietNumbers) {
+          const watch = shell?.pullRequests?.find((link) => link.number === number)?.watch;
+          assert.isDefined(watch);
+          const { awaitingBaseline: _ignored, ...settled } = watch;
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request-watch.sync",
+            commandId: CommandId.make(`pr-watch-cold-start-seed-${number}`),
+            threadId,
+            host: "github.com",
+            repository: "pingdotgg/t3code",
+            number,
+            startedAt: watch.startedAt,
+            watch: { ...settled, headSha: `head-${number}`, checksPending: false, passed: true },
+          });
+        }
+        yield* worker.drain();
+
+        const reactor = yield* makeReactor();
+        yield* reactor.start();
+        // Let the forked sweep fiber enter its startup jitter sleep; nothing polls at t=0.
+        yield* TestClock.adjust("0 millis");
+        assert.deepEqual(yield* Queue.clear(polled), []);
+
+        // Advancing past startup jitter runs sweep 1: active + 8 settled quiet PRs (9 feeds).
+        yield* TestClock.adjust("15 seconds");
+        const firstWave = yield* takeN(polled, 9);
+        const firstFeeds = yield* takeN(feedsStarted, 9);
+        assert.deepEqual(yield* Queue.clear(polled), []);
+        assert.deepEqual(yield* Queue.clear(feedsStarted), []);
+        assert.include(firstWave, activeNumber);
+        assert.sameMembers(firstFeeds, firstWave);
+
+        // Next scheduled sweep hydrates and subscribes the remaining 2 settled quiet PRs.
+        yield* TestClock.adjust("0 millis");
+        yield* TestClock.adjust("2 minutes");
+        const secondWave = yield* takeN(polled, allNumbers.length);
+        const secondFeeds = yield* takeN(feedsStarted, 2);
+        assert.sameMembers([...new Set([...firstWave, ...secondWave])], allNumbers);
+        assert.sameMembers([...firstFeeds, ...secondFeeds], allNumbers);
       }),
   );
 

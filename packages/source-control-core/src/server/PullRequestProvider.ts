@@ -80,6 +80,17 @@ export interface ProviderChangeRequestWatchFingerprint {
   readonly coversDetail?: boolean;
 }
 
+/** Event stream signal: `"opened"` / `"disconnected"` mark liveness; others narrow what to reread. */
+export type ProviderChangeRequestEventKind =
+  | "opened"
+  | "disconnected"
+  | "checks"
+  | "remarks"
+  | "state"
+  | "head"
+  | "conflict"
+  | "unknown";
+
 export interface PullRequestProviderFailure {
   readonly reason: PullRequestProviderError["reason"];
   readonly retryAt?: number | undefined;
@@ -394,6 +405,11 @@ export interface PullRequestProviderApi {
   /** Concurrent summary reads share requests, so callers may keep many in flight. */
   readonly batchesReads?: boolean;
   /**
+   * Provider enforces `SourceControlRateLimit` itself per resource and credential,
+   * so host-wide backoff in `PullRequestService` must not pause unrelated resources.
+   */
+  readonly managesRateLimit?: boolean;
+  /**
    * Absent means every host detected as this kind is read. A host it refuses is listed as one that
    * cannot be browsed here, and nothing is sent for it.
    */
@@ -486,7 +502,7 @@ export interface PullRequestProviderApi {
    */
   readonly changeRequestEvents?: (
     input: ProviderRepositoryRef & { readonly number: number },
-  ) => Stream.Stream<void>;
+  ) => Stream.Stream<ProviderChangeRequestEventKind>;
 
   readonly getChangeRequestStack?: (
     input: ProviderRepositoryRef & { readonly includeDetails?: boolean; readonly number: number },

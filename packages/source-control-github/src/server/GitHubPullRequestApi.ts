@@ -1109,6 +1109,7 @@ export const make = Effect.gen(function* () {
       readonly cwd: string;
       readonly host: string;
       readonly repository?: string;
+      readonly allowReserve?: boolean;
     }) {
       const unavailable = () => new GitHubViewerLoginUnavailableError({ cwd: input.cwd });
       const host = input.host.toLowerCase();
@@ -1142,7 +1143,12 @@ export const make = Effect.gen(function* () {
                 return { ...credential, ...cached.value };
               // Pin verification so an auth switch cannot poison its cache entry.
               const identity = yield* api
-                .rest({ host, operation: "getRoutingIdentity", path: "user", allowReserve: true })
+                .rest({
+                  host,
+                  operation: "getRoutingIdentity",
+                  path: "user",
+                  ...(input.allowReserve === undefined ? {} : { allowReserve: input.allowReserve }),
+                })
                 .pipe(
                   Effect.flatMap((response) =>
                     decodeRoutingIdentity(response.body).pipe(Effect.mapError(unavailable)),
@@ -1155,7 +1161,9 @@ export const make = Effect.gen(function* () {
                         GitHubGraphQlClient.call({
                           host,
                           operation: "getRoutingIdentity",
-                          allowReserve: true,
+                          ...(input.allowReserve === undefined
+                            ? {}
+                            : { allowReserve: input.allowReserve }),
                         }),
                         Effect.catchTags({
                           GraphQLClientError: () => Effect.fail(unavailable()),
@@ -1189,7 +1197,7 @@ export const make = Effect.gen(function* () {
     input,
     use,
   ) =>
-    captureVerifiedCredential(input).pipe(
+    captureVerifiedCredential({ ...input, allowReserve: true }).pipe(
       Effect.flatMap(({ host, token, source, accountId, viewer, credentialFingerprint }) =>
         use({ accountId, viewer, credentialFingerprint }).pipe(
           Effect.provideService(SourceControlRateLimit.CredentialScope, credentialFingerprint),
@@ -1205,7 +1213,7 @@ export const make = Effect.gen(function* () {
       ),
     );
   const getRoutingIdentity: GitHubPullRequestApi["Service"]["getRoutingIdentity"] = (input) =>
-    captureVerifiedCredential(input).pipe(
+    captureVerifiedCredential({ ...input, allowReserve: true }).pipe(
       Effect.map(({ accountId, viewer }) => ({ accountId, viewer })),
     );
 
@@ -2001,7 +2009,7 @@ export const make = Effect.gen(function* () {
     revalidateChecks,
     getRoutingIdentity,
     getViewerLogin: Effect.fn("GitHubPullRequestApi.getViewerLogin")(function (input) {
-      return getRoutingIdentity(input).pipe(Effect.map((identity) => identity.viewer));
+      return captureVerifiedCredential(input).pipe(Effect.map((identity) => identity.viewer));
     }),
 
     listPullRequests: Effect.fn("GitHubPullRequestApi.listPullRequests")(function (input) {

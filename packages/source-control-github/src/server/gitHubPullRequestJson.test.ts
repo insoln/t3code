@@ -1183,67 +1183,96 @@ describe("repository references", () => {
 });
 
 describe("pull request watch fingerprints", () => {
-  it("moves status with checks and queue removals, and remarks with comments, not across", () => {
-    const pullRequest = (input: {
-      readonly running: number;
-      readonly failed: number;
-      readonly commentEditedAt: string | null;
-      readonly reviews: number;
-      readonly removals: number;
-      readonly timelineItems: number;
-    }) => ({
-      state: "OPEN",
-      mergeable: "MERGEABLE",
-      headRefOid: "abc123",
-      comments: { totalCount: 1, nodes: [{ lastEditedAt: input.commentEditedAt }] },
-      reviews: { totalCount: input.reviews, nodes: [] },
-      reviewThreads: { totalCount: 0 },
-      mergeQueueRemovals: { totalCount: input.timelineItems, filteredCount: input.removals },
-      commits: {
-        nodes: [
-          {
-            commit: {
-              statusCheckRollup: {
-                contexts: {
-                  checkRunCountsByState: [
-                    { state: "IN_PROGRESS", count: input.running },
-                    { state: "FAILURE", count: input.failed },
-                    { state: "SUCCESS", count: 0 },
-                  ],
-                  statusContextCountsByState: null,
-                },
-              },
-            },
-          },
-        ],
-      },
-    });
-    const fingerprint = (input: Parameters<typeof pullRequest>[0]) =>
-      toPullRequestWatchFingerprint(decodeWatched(pullRequest(input)));
+  it("moves status with checks and queue removals, and remarks with comments, reviews, and edits, not across", () => {
     const base = {
       running: 2,
       failed: 0,
-      commentEditedAt: null,
+      updatedAt: "2026-10-05T20:00:00Z",
+      commentId: "IC_1",
+      commentUpdatedAt: "2026-10-05T20:00:00Z",
+      commentEditedAt: null as string | null,
       reviews: 1,
+      reviewId: "PRR_1",
+      reviewUpdatedAt: "2026-10-05T19:00:00Z",
+      reviewEditedAt: null as string | null,
       removals: 0,
-      timelineItems: 3,
     };
-    const before = fingerprint(base);
-    const checkFinished = fingerprint({ ...base, running: 1, failed: 1 });
-    const summaryEdited = fingerprint({ ...base, commentEditedAt: "2026-10-05T23:47:43Z" });
-    const replied = fingerprint({ ...base, reviews: 2 });
-
-    expect(checkFinished.status).not.toBe(before.status);
-    expect(checkFinished.remarks).toBe(before.remarks);
-    expect(summaryEdited.remarks).not.toBe(before.remarks);
-    expect(summaryEdited.status).toBe(before.status);
-    expect(replied.remarks).not.toBe(before.remarks);
-    // Queued and dropped between two passes leaves the head and its checks as they were.
-    const dropped = fingerprint({ ...base, removals: 1, timelineItems: 5 });
-    expect(dropped.status).not.toBe(before.status);
-    expect(dropped.remarks).toBe(before.remarks);
-    // GitHub's totalCount counts every timeline item, whatever itemTypes asks for.
-    const queued = fingerprint({ ...base, timelineItems: 4 });
-    expect(queued.status).toBe(before.status);
+    const fingerprint = (overrides: Partial<typeof base> = {}) => {
+      const input = { ...base, ...overrides };
+      return toPullRequestWatchFingerprint(
+        decodeWatched({
+          state: "OPEN",
+          mergeable: "MERGEABLE",
+          headRefOid: "abc123",
+          updatedAt: input.updatedAt,
+          comments: {
+            totalCount: 1,
+            nodes: [
+              {
+                id: input.commentId,
+                updatedAt: input.commentUpdatedAt,
+                lastEditedAt: input.commentEditedAt,
+              },
+            ],
+          },
+          reviews: {
+            totalCount: input.reviews,
+            nodes: [
+              {
+                id: input.reviewId,
+                updatedAt: input.reviewUpdatedAt,
+                lastEditedAt: input.reviewEditedAt,
+              },
+            ],
+          },
+          reviewThreads: { totalCount: 0 },
+          mergeQueueRemovals: { filteredCount: input.removals },
+          commits: {
+            nodes: [
+              {
+                commit: {
+                  statusCheckRollup: {
+                    contexts: {
+                      checkRunCountsByState: [
+                        { state: "IN_PROGRESS", count: input.running },
+                        { state: "FAILURE", count: input.failed },
+                        { state: "SUCCESS", count: 0 },
+                      ],
+                      statusContextCountsByState: null,
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        }),
+      );
+    };
+    const before = fingerprint();
+    const cases: ReadonlyArray<readonly [Partial<typeof base>, boolean, boolean]> = [
+      [{ running: 1, failed: 1 }, true, false],
+      [
+        { commentUpdatedAt: "2026-10-05T23:47:43Z", commentEditedAt: "2026-10-05T23:47:43Z" },
+        false,
+        true,
+      ],
+      [{ commentId: "IC_2", commentUpdatedAt: "2026-10-05T23:48:00Z" }, false, true],
+      [{ reviews: 2 }, false, true],
+      [
+        { reviewUpdatedAt: "2026-10-05T23:49:00Z", reviewEditedAt: "2026-10-05T23:49:00Z" },
+        false,
+        true,
+      ],
+      [{ updatedAt: "2026-10-05T23:50:00Z" }, false, true],
+      // Queued and dropped between two passes leaves the head and its checks as they were.
+      [{ removals: 1 }, true, false],
+    ];
+    for (const [overrides, statusMoves, remarksMoves] of cases) {
+      const next = fingerprint(overrides);
+      expect([next.status !== before.status, next.remarks !== before.remarks]).toEqual([
+        statusMoves,
+        remarksMoves,
+      ]);
+    }
   });
 });

@@ -1,7 +1,9 @@
+import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
 import * as Effect from "effect/Effect";
+import * as RequestResolver from "effect/RequestResolver";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import { GraphQLClient, GraphQLClientError, GraphQLGroup } from "effect/graphql";
+import { GraphQLClient, GraphQLClientError, GraphQLGroup, GraphQLResolver } from "effect/graphql";
 import {
   IssueTrackerKind,
   type IssueCapabilities,
@@ -16,6 +18,7 @@ import {
   type IssueTrackerApi,
 } from "@t3tools/source-control-core/server/IssueTracker";
 
+import * as GitHubAppAccess from "./GitHubAppAccess.ts";
 import * as GitHubRest from "./GitHubRest.ts";
 import { readIssueTemplates } from "./gitHubIssueTemplates.ts";
 import * as GitHubRequestPolicy from "./GitHubRequestPolicy.ts";
@@ -36,6 +39,12 @@ import {
 } from "./gitHubIssueJson.ts";
 
 const KIND = IssueTrackerKind.make("github");
+// Each detail slice pulls comments, timeline items, labels, assignees and linked PRs; keep batches
+// modest so busy issues stay well under the 8 MB response cap and GitHub's query timeout.
+const DETAIL_ALIASES_PER_REQUEST = 8;
+const LINK_ALIASES_PER_REQUEST = 25;
+// Cache checks stagger reads across scheduler ticks; allow time to batch.
+const ISSUE_BATCH_WINDOW = "10 millis";
 
 const CAPABILITIES: IssueCapabilities = {
   create: true,
@@ -141,7 +150,25 @@ const group = GraphQLGroup.merge(
 
 export const make = Effect.gen(function* () {
   const api = yield* GitHubRest.GitHubRest;
+  const appAccess = yield* GitHubAppAccess.GitHubAppAccess;
   const client = yield* GraphQLClient.make(group).pipe(Effect.provide(GitHubGraphQlClient.layer));
+
+  const batchOptions = { batchKey: GitHubGraphQlClient.batchKey } as const;
+  const detailResolver = GraphQLResolver.aliased(client.IssueDetail, batchOptions).pipe(
+    RequestResolver.setDelay(ISSUE_BATCH_WINDOW),
+    RequestResolver.batchN(DETAIL_ALIASES_PER_REQUEST),
+  );
+  const detailWithStatusResolver = GraphQLResolver.aliased(
+    client.IssueDetailWithStatus,
+    batchOptions,
+  ).pipe(
+    RequestResolver.setDelay(ISSUE_BATCH_WINDOW),
+    RequestResolver.batchN(DETAIL_ALIASES_PER_REQUEST),
+  );
+  const linkMetadataResolver = GraphQLResolver.aliased(client.IssueLinkMetadata, batchOptions).pipe(
+    RequestResolver.setDelay(ISSUE_BATCH_WINDOW),
+    RequestResolver.batchN(LINK_ALIASES_PER_REQUEST),
+  );
 
   const fail =
     (operation: string) =>
@@ -192,6 +219,26 @@ export const make = Effect.gen(function* () {
       effect: Effect.Effect<A, E, R>,
     ) =>
       effect.pipe(GitHubGraphQlClient.call({ host, operation }), Effect.mapError(fail(operation)));
+
+  // Pin each repo's credential before batching so App-covered and personal-only repos stay in
+  // separate batches instead of failing each other on App-to-personal fallback.
+  const withRepoCredential =
+    (host: string, scope: string, operation: string) =>
+    <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      appAccess.credentialFor(host, scope).pipe(
+        Effect.mapError(fail(operation)),
+        Effect.flatMap((held) =>
+          effect.pipe(
+            Effect.provideService(GitHubRequestPolicy.PinnedGitHubCredential, {
+              host: normalizeHost(host),
+              token: held.token,
+              credentialFingerprint: held.fingerprint,
+              ...(held.source === undefined ? {} : { source: held.source }),
+              ...(held.account === undefined ? {} : { account: held.account }),
+            }),
+          ),
+        ),
+      );
 
   const verifiedIssue = Effect.fn("GitHubIssueTracker.verifiedIssue")(function* (
     input: { readonly host: string; readonly scope: string; readonly key: string },
@@ -265,17 +312,20 @@ export const make = Effect.gen(function* () {
 
     getIssue: Effect.fn("GitHubIssueTracker.getIssue")(function* (input) {
       const { owner, name, number } = yield* issue(input, "getIssue");
-      const legacy = client.IssueDetail({ owner, name, number }).pipe(
+      const pin = withRepoCredential(input.host, `${owner}/${name}`, "getIssue");
+      const legacy = GraphQLResolver.request({ owner, name, number }, detailResolver).pipe(
         graphql(input.host, "getIssue"),
         Effect.map((result) => ({ result, statusRead: null })),
       );
-      const { result, statusRead } = yield* asksStatuses(input.host)
-        ? client.IssueDetailWithStatus({ owner, name, number }).pipe(
-            graphql(input.host, "getIssue"),
-            Effect.map((result) => ({ result, statusRead: result.repository })),
-            Effect.catchIf(statusesRefused, () => legacy),
-          )
-        : legacy;
+      const { result, statusRead } = yield* (
+        asksStatuses(input.host)
+          ? GraphQLResolver.request({ owner, name, number }, detailWithStatusResolver).pipe(
+              graphql(input.host, "getIssue"),
+              Effect.map((result) => ({ result, statusRead: result.repository })),
+              Effect.catchIf(statusesRefused, () => legacy),
+            )
+          : legacy
+      ).pipe(pin);
       const repository = result.repository;
       const raw = repository?.issue;
       if (repository == null || raw == null) return yield* notFound("getIssue");
@@ -325,7 +375,7 @@ export const make = Effect.gen(function* () {
             withAssignees: assigneesCursor !== null,
             withClosingPullRequests: closingPullRequestsCursor !== null,
           })
-          .pipe(graphql(input.host, "getIssue"));
+          .pipe(graphql(input.host, "getIssue"), pin);
         const next = page.repository?.issue;
         if (next == null) return yield* notFound("getIssue");
         if (labelsCursor !== null) {
@@ -389,9 +439,13 @@ export const make = Effect.gen(function* () {
 
     getIssueLink: Effect.fn("GitHubIssueTracker.getIssueLink")(function* (input) {
       const { owner, name, number } = yield* issue(input, "getIssue");
-      const result = yield* client
-        .IssueLinkMetadata({ owner, name, number })
-        .pipe(graphql(input.host, "getIssue"));
+      const result = yield* GraphQLResolver.request(
+        { owner, name, number },
+        linkMetadataResolver,
+      ).pipe(
+        graphql(input.host, "getIssue"),
+        withRepoCredential(input.host, `${owner}/${name}`, "getIssue"),
+      );
       const found = result.repository?.issue;
       if (found == null) return yield* notFound("getIssue");
       return { displayKey: `#${found.number}`, title: found.title, url: found.url };
